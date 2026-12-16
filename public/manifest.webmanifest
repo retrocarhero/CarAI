@@ -1,0 +1,20 @@
+{
+  "name": "Car AI — UK Vehicle History Scanner",
+  "short_name": "Car AI",
+  "description": "Multi-plate UK vehicle history scanner with DVLA VES, DVSA MOT records, mileage checks, and deep web OSINT.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#F5F7FB",
+  "theme_color": "#FFFFFF",
+  "categories": ["utilities", "productivity", "lifestyle"],
+  "icons": [
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

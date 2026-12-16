@@ -1,0 +1,63 @@
+import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
+import { generateTop3Checks } from '../_shared/buyingGuide.ts';
+import type { VehicleOsintRequest } from '../_shared/types.ts';
+import { formatUkVrm, isValidUkVrm, normaliseVrm } from '../_shared/vrm.ts';
+
+interface QuickChecksRequest {
+  vrm: string;
+  vehicleContext?: VehicleOsintRequest['vehicleContext'];
+}
+
+interface QuickChecksResponse {
+  vrm: string;
+  normalisedVrm: string;
+  top_3_checks: string[];
+  processingMs: number;
+  generatedAt: string;
+}
+
+/**
+ * Ultra-fast (~1.5-2.5s) standalone endpoint for Free Scan `top_3_checks`.
+ * Runs immediately after DVLA/MOT returns — without waiting for Serper web crawling
+ * or Gemini Vision photo OCR — so buyers see actionable mechanical priorities right away.
+ */
+Deno.serve(async (req: Request): Promise<Response> => {
+  const preflight = handleCorsPreflight(req);
+  if (preflight) return preflight;
+
+  if (req.method !== 'POST') {
+    return errorResponse('Method not allowed. Use POST.', 405);
+  }
+
+  let body: QuickChecksRequest;
+  try {
+    body = (await req.json()) as QuickChecksRequest;
+  } catch {
+    return errorResponse('Invalid JSON request body.', 400);
+  }
+
+  const normalised = normaliseVrm(body.vrm ?? '');
+  if (!isValidUkVrm(normalised)) {
+    return errorResponse('Provide a valid UK registration mark (vrm).', 400);
+  }
+
+  const formatted = formatUkVrm(normalised);
+  const startedAt = Date.now();
+
+  const top3Checks = await generateTop3Checks({
+    registration: formatted,
+    normalisedRegistration: normalised,
+    vehicleContext: body.vehicleContext,
+    osintSummary: 'Live web & photo OSINT scan still in progress — base checks on DVLA spec, mileage, and DVSA MOT history.',
+  });
+
+  const response: QuickChecksResponse = {
+    vrm: formatted,
+    normalisedVrm: normalised,
+    top_3_checks: top3Checks,
+    processingMs: Date.now() - startedAt,
+    generatedAt: new Date().toISOString(),
+  };
+
+  return jsonResponse(response);
+});

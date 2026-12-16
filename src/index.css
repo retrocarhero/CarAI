@@ -1,0 +1,44 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: light;
+  }
+
+  html,
+  body {
+    background-color: #f5f7fb;
+    color: #0f172a;
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Roboto", "Segoe UI", sans-serif;
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+/* UK Number Plate Typography */
+.uk-plate-font {
+  font-family: ui-monospace, "SFMono-Regular", "Roboto Mono", Menlo, Monaco, Consolas, monospace;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Soft CarVertical-style elevated card */
+.cv-card {
+  background-color: #ffffff;
+  border: 1px solid #e6ecf5;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+}
+
+/* Safe area helpers for Android edge-to-edge */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+/* Hide scrollbars cleanly on horizontal chip strips */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

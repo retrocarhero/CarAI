@@ -1,0 +1,14 @@
+# Supabase project configuration for PlateIntel Edge Functions
+project_id = "plateintel"
+
+[functions.extract-plates]
+verify_jwt = false
+
+[functions.vehicle-lookup]
+verify_jwt = false
+
+[functions.vehicle-osint]
+verify_jwt = false
+
+[functions.vehicle-salvage]
+verify_jwt = false
