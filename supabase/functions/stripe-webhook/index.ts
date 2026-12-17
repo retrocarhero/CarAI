@@ -122,7 +122,17 @@ Deno.serve(async (req: Request): Promise<Response> => {
       return jsonResponse({ received: true, skipped: 'unpaid_session' });
     }
     planTier = metaPlan ?? (obj.mode === 'subscription' ? 'trade_pro' : 'buyer_pass');
-    creditsDelta = planTier === 'buyer_pass' ? 3 : 0;
+    const rawMetaCredits =
+      typeof metadata.credits === 'string'
+        ? Number.parseInt(metadata.credits, 10)
+        : typeof metadata.credits === 'number'
+          ? Math.trunc(metadata.credits)
+          : NaN;
+    const resolvedCredits =
+      Number.isFinite(rawMetaCredits) && rawMetaCredits >= 1 && rawMetaCredits <= 50
+        ? rawMetaCredits
+        : 3;
+    creditsDelta = planTier === 'buyer_pass' ? resolvedCredits : 0;
   } else if (event.type === 'customer.subscription.deleted') {
     planTier = 'free';
     planExpiresAt = new Date().toISOString();

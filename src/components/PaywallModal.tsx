@@ -162,12 +162,12 @@ export const PaywallModal: FC<PaywallModalProps> = ({
                   </span>
                 </div>
                 <div className="mt-2 flex items-baseline gap-1">
-                  <span className="font-mono text-2xl font-extrabold text-slate-900">£39</span>
+                  <span className="font-mono text-2xl font-extrabold text-slate-900">£49.99</span>
                   <span className="text-xs text-slate-500">/ month</span>
                 </div>
                 <ul className="mt-3 space-y-1.5 text-xs text-slate-700">
                   {[
-                    'Everything in Buyer Pass — Unlimited Reports',
+                    'Everything in Buyer Pass — up to 40 full reports/mo',
                     'Forecourt & Auction Radar Multi-Car Ranking',
                     '1-Tap CSV Auction Sheet Export & Watchlist',
                     'On-Site Viewing Co-Pilot & Advert Auditor',

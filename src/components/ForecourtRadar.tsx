@@ -260,7 +260,7 @@ export const ForecourtRadar: FC<ForecourtRadarProps> = ({
               <strong className="text-slate-900">
                 {batchItems.length} vehicles ranked by Buy Score &amp; margin.
               </strong>{' '}
-              Upgrade to <strong>Trade Pro (£39/mo)</strong> for Forecourt Radar, CSV auction sheets
+              Upgrade to <strong>Trade Pro (£49.99/mo)</strong> for Forecourt Radar, CSV auction sheets
               &amp; Watchlist.
             </div>
             <button

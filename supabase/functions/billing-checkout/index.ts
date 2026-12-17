@@ -1,10 +1,67 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
 
+type CheckoutPlanId =
+  | 'buyer_pass'
+  | 'single_check'
+  | 'bundle_3'
+  | 'bundle_5'
+  | 'bundle_10'
+  | 'trade_pro';
+
 interface CheckoutRequest {
-  plan: 'buyer_pass' | 'trade_pro';
+  plan: CheckoutPlanId;
   successUrl?: string;
   cancelUrl?: string;
 }
+
+interface PlanSpec {
+  planTier: 'buyer_pass' | 'trade_pro';
+  mode: 'payment' | 'subscription';
+  credits: number;
+  priceEnvKey: string;
+  fallbackPriceEnvKey?: string;
+}
+
+const PLAN_SPECS: Record<CheckoutPlanId, PlanSpec> = {
+  single_check: {
+    planTier: 'buyer_pass',
+    mode: 'payment',
+    credits: 1,
+    priceEnvKey: 'STRIPE_PRICE_SINGLE_CHECK',
+    fallbackPriceEnvKey: 'STRIPE_PRICE_BUYER_PASS',
+  },
+  buyer_pass: {
+    planTier: 'buyer_pass',
+    mode: 'payment',
+    credits: 3,
+    priceEnvKey: 'STRIPE_PRICE_BUYER_PASS',
+  },
+  bundle_3: {
+    planTier: 'buyer_pass',
+    mode: 'payment',
+    credits: 3,
+    priceEnvKey: 'STRIPE_PRICE_BUNDLE_3',
+    fallbackPriceEnvKey: 'STRIPE_PRICE_BUYER_PASS',
+  },
+  bundle_5: {
+    planTier: 'buyer_pass',
+    mode: 'payment',
+    credits: 5,
+    priceEnvKey: 'STRIPE_PRICE_BUNDLE_5',
+  },
+  bundle_10: {
+    planTier: 'buyer_pass',
+    mode: 'payment',
+    credits: 10,
+    priceEnvKey: 'STRIPE_PRICE_BUNDLE_10',
+  },
+  trade_pro: {
+    planTier: 'trade_pro',
+    mode: 'subscription',
+    credits: 0,
+    priceEnvKey: 'STRIPE_PRICE_TRADE_PRO',
+  },
+};
 
 interface SupabaseAuthUser {
   id?: string;
@@ -57,24 +114,23 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return errorResponse('Invalid JSON request body.', 400);
   }
 
-  if (body.plan !== 'buyer_pass' && body.plan !== 'trade_pro') {
-    return errorResponse('Specify plan as "buyer_pass" or "trade_pro".', 400);
+  const spec = PLAN_SPECS[body.plan];
+  if (!spec) {
+    return errorResponse(
+      'Specify plan as "single_check", "buyer_pass", "bundle_3", "bundle_5", "bundle_10", or "trade_pro".',
+      400,
+    );
   }
 
   const stripeSecret = Deno.env.get('STRIPE_SECRET_KEY')?.trim();
   const priceId =
-    body.plan === 'buyer_pass'
-      ? Deno.env.get('STRIPE_PRICE_BUYER_PASS')?.trim()
-      : Deno.env.get('STRIPE_PRICE_TRADE_PRO')?.trim();
+    Deno.env.get(spec.priceEnvKey)?.trim() ||
+    (spec.fallbackPriceEnvKey ? Deno.env.get(spec.fallbackPriceEnvKey)?.trim() : undefined);
 
   if (!stripeSecret || !priceId) {
     return errorResponse(
       `Stripe Checkout is not configured yet (missing ${
-        !stripeSecret
-          ? 'STRIPE_SECRET_KEY'
-          : body.plan === 'buyer_pass'
-            ? 'STRIPE_PRICE_BUYER_PASS'
-            : 'STRIPE_PRICE_TRADE_PRO'
+        !stripeSecret ? 'STRIPE_SECRET_KEY' : spec.priceEnvKey
       } in Supabase Edge Function secrets).`,
       503,
     );
@@ -84,23 +140,28 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const successUrl =
     body.successUrl?.startsWith('http')
       ? body.successUrl
-      : `${origin}/?checkout=success&plan=${body.plan}`;
+      : `${origin}/?checkout=success&plan=${spec.planTier}`;
   const cancelUrl =
     body.cancelUrl?.startsWith('http') ? body.cancelUrl : `${origin}/?checkout=cancelled`;
 
-  const mode = body.plan === 'trade_pro' ? 'subscription' : 'payment';
+  const mode = spec.mode;
   const form = new URLSearchParams();
   form.set('mode', mode);
+  form.set('allow_promotion_codes', 'true');
   form.set('line_items[0][price]', priceId);
   form.set('line_items[0][quantity]', '1');
   form.set('success_url', successUrl);
   form.set('cancel_url', cancelUrl);
   form.set('client_reference_id', user.id);
   form.set('metadata[user_id]', user.id);
-  form.set('metadata[plan_tier]', body.plan);
+  form.set('metadata[plan_tier]', spec.planTier);
+  form.set('metadata[bundle_id]', body.plan);
+  if (spec.credits > 0) {
+    form.set('metadata[credits]', String(spec.credits));
+  }
   if (mode === 'subscription') {
     form.set('subscription_data[metadata][user_id]', user.id);
-    form.set('subscription_data[metadata][plan_tier]', body.plan);
+    form.set('subscription_data[metadata][plan_tier]', spec.planTier);
   }
   if (user.email) {
     form.set('customer_email', user.email);
