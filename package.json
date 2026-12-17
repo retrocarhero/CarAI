@@ -15,8 +15,8 @@
     "android:open": "npx cap open android",
     "android:apk": "npm run build && npx cap sync android && JAVA_HOME=\"$HOME/Library/Java/JavaVirtualMachines/jbr-21.0.11/Contents/Home\" ANDROID_HOME=\"$HOME/Library/Android/sdk\" ./android/gradlew -p android assembleDebug",
     "android:aab": "npm run build && npx cap sync android && JAVA_HOME=\"$HOME/Library/Java/JavaVirtualMachines/jbr-21.0.11/Contents/Home\" ANDROID_HOME=\"$HOME/Library/Android/sdk\" ./android/gradlew -p android bundleRelease",
-    "supabase:secrets": "npx supabase secrets set --env-file supabase/.env",
-    "supabase:deploy": "npx supabase functions deploy extract-plates --no-verify-jwt --yes && npx supabase functions deploy vehicle-lookup --no-verify-jwt --yes && npx supabase functions deploy vehicle-quick-checks --no-verify-jwt --yes && npx supabase functions deploy vehicle-osint --no-verify-jwt --yes && npx supabase functions deploy vehicle-salvage --no-verify-jwt --yes && npx supabase functions deploy vehicle-provenance --no-verify-jwt --yes && npx supabase functions deploy viewing-copilot --no-verify-jwt --yes && npx supabase functions deploy account-entitlement --no-verify-jwt --yes && npx supabase functions deploy delete-account --no-verify-jwt --yes && npx supabase functions deploy billing-checkout --no-verify-jwt --yes && npx supabase functions deploy stripe-webhook --no-verify-jwt --yes && npx supabase functions deploy verify-play-purchase --no-verify-jwt --yes"
+    "supabase:secrets": "npx supabase secrets set --env-file supabase/.env --remote=wlasaanktgsnwaxesbqj --yes",
+    "supabase:deploy": "for fn in extract-plates vehicle-lookup vehicle-quick-checks vehicle-osint vehicle-salvage vehicle-provenance viewing-copilot account-entitlement delete-account billing-checkout stripe-webhook verify-play-purchase; do npx supabase functions deploy $fn --remote=wlasaanktgsnwaxesbqj --no-verify-jwt --yes || exit 1; done"
   },
   "dependencies": {
     "@capacitor/android": "^7.2.0",
