@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
+    "test": "vitest run",
     "typecheck": "tsc -b --noEmit && tsc -p supabase/functions/tsconfig.json --noEmit",
     "cap:sync": "npx cap sync android",
     "android:sync": "npm run build && npx cap sync android",
@@ -15,10 +16,11 @@
     "android:apk": "npm run build && npx cap sync android && JAVA_HOME=\"$HOME/Library/Java/JavaVirtualMachines/jbr-21.0.11/Contents/Home\" ANDROID_HOME=\"$HOME/Library/Android/sdk\" ./android/gradlew -p android assembleDebug",
     "android:aab": "npm run build && npx cap sync android && JAVA_HOME=\"$HOME/Library/Java/JavaVirtualMachines/jbr-21.0.11/Contents/Home\" ANDROID_HOME=\"$HOME/Library/Android/sdk\" ./android/gradlew -p android bundleRelease",
     "supabase:secrets": "npx supabase secrets set --env-file supabase/.env",
-    "supabase:deploy": "npx supabase functions deploy extract-plates --no-verify-jwt && npx supabase functions deploy vehicle-lookup --no-verify-jwt && npx supabase functions deploy vehicle-osint --no-verify-jwt && npx supabase functions deploy vehicle-salvage --no-verify-jwt"
+    "supabase:deploy": "npx supabase functions deploy extract-plates --no-verify-jwt --yes && npx supabase functions deploy vehicle-lookup --no-verify-jwt --yes && npx supabase functions deploy vehicle-quick-checks --no-verify-jwt --yes && npx supabase functions deploy vehicle-osint --no-verify-jwt --yes && npx supabase functions deploy vehicle-salvage --no-verify-jwt --yes && npx supabase functions deploy vehicle-provenance --no-verify-jwt --yes && npx supabase functions deploy viewing-copilot --no-verify-jwt --yes && npx supabase functions deploy account-entitlement --no-verify-jwt --yes && npx supabase functions deploy delete-account --no-verify-jwt --yes && npx supabase functions deploy billing-checkout --no-verify-jwt --yes && npx supabase functions deploy stripe-webhook --no-verify-jwt --yes && npx supabase functions deploy verify-play-purchase --no-verify-jwt --yes"
   },
   "dependencies": {
     "@capacitor/android": "^7.2.0",
+    "@capacitor/app": "^7.1.2",
     "@capacitor/camera": "^7.0.1",
     "@capacitor/core": "^7.2.0",
     "@capacitor/filesystem": "^7.1.2",
@@ -37,6 +39,7 @@
     "@vitejs/plugin-react": "^4.5.0",
     "tailwindcss": "^4.1.7",
     "typescript": "^5.8.3",
-    "vite": "^6.3.5"
+    "vite": "^6.3.5",
+    "vitest": "^5.1.2"
   }
 }

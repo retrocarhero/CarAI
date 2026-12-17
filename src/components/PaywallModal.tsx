@@ -1,32 +1,51 @@
 import { useState, type FC } from 'react';
+import { Capacitor } from '@capacitor/core';
 import {
   AlertCircle,
   CheckCircle2,
   Crown,
   Loader2,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
 import type { PlanTier } from '../types/plateIntel';
-import { startPlanUpgrade } from '../lib/billing';
+import {
+  deleteCurrentAccount,
+  openAndroidSubscriptionManager,
+  restoreAndroidPurchases,
+  startPlanUpgrade,
+} from '../lib/billing';
 
 interface PaywallModalProps {
   open: boolean;
   currentPlan: PlanTier;
+  buyerPassCredits?: number;
+  tradeProUsed?: number;
+  tradeProLimit?: number;
   onClose: () => void;
+  onRefreshEntitlement?: () => Promise<void>;
   onAlreadyEntitledRetry?: () => void;
 }
 
 export const PaywallModal: FC<PaywallModalProps> = ({
   open,
   currentPlan,
+  buyerPassCredits = 0,
+  tradeProUsed = 0,
+  tradeProLimit = 40,
   onClose,
+  onRefreshEntitlement,
   onAlreadyEntitledRetry,
 }) => {
-  const [busyPlan, setBusyPlan] = useState<'buyer_pass' | 'trade_pro' | null>(null);
+  const [busyPlan, setBusyPlan] = useState<'buyer_pass' | 'trade_pro' | 'refresh' | 'delete' | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const isNativeAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
 
   if (!open) return null;
 
@@ -72,6 +91,8 @@ export const PaywallModal: FC<PaywallModalProps> = ({
               <h2 className="text-base font-extrabold">Unlock Full Car AI Intelligence</h2>
               <p className="text-xs text-blue-100">
                 Current plan: <strong className="uppercase">{currentPlan.replace('_', ' ')}</strong>
+                {currentPlan === 'buyer_pass' ? ` · ${buyerPassCredits} credit${buyerPassCredits === 1 ? '' : 's'} left` : ''}
+                {currentPlan === 'trade_pro' ? ` · ${tradeProUsed}/${tradeProLimit} monthly checks` : ''}
               </p>
             </div>
           </div>
@@ -201,6 +222,90 @@ export const PaywallModal: FC<PaywallModalProps> = ({
               Your account is already {currentPlan.replace('_', ' ').toUpperCase()} — Load Full Guide Now
             </button>
           )}
+
+          {/* Account Sync, Android Restore & GDPR/Play Account Deletion Controls (#18, #19, #20) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-[11px] text-slate-500">
+            <div className="flex flex-wrap items-center gap-2">
+              {onRefreshEntitlement && (
+                <button
+                  type="button"
+                  disabled={busyPlan !== null}
+                  onClick={async () => {
+                    setBusyPlan('refresh');
+                    setErrorMessage(null);
+                    try {
+                      if (isNativeAndroid) {
+                        const restored = await restoreAndroidPurchases();
+                        if (restored > 0) {
+                          setStatusMessage(`Restored ${restored} Google Play purchase(s).`);
+                        }
+                      }
+                      await onRefreshEntitlement();
+                      setStatusMessage('Subscription status synced.');
+                    } catch (err) {
+                      setErrorMessage(err instanceof Error ? err.message : 'Sync failed.');
+                    } finally {
+                      setBusyPlan(null);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 font-semibold text-blue-600 hover:underline"
+                >
+                  <RefreshCw className={`h-3 w-3 ${busyPlan === 'refresh' ? 'animate-spin' : ''}`} />
+                  <span>{isNativeAndroid ? 'Restore Purchases' : 'Refresh Plan Status'}</span>
+                </button>
+              )}
+              {isNativeAndroid && (
+                <button
+                  type="button"
+                  onClick={() => void openAndroidSubscriptionManager()}
+                  className="font-semibold text-slate-600 hover:underline"
+                >
+                  Manage in Google Play
+                </button>
+              )}
+            </div>
+
+            {!confirmDelete ? (
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(true)}
+                className="inline-flex items-center gap-1 font-medium text-slate-400 hover:text-rose-600"
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>Delete Account</span>
+              </button>
+            ) : (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={busyPlan !== null}
+                  onClick={async () => {
+                    setBusyPlan('delete');
+                    setErrorMessage(null);
+                    try {
+                      await deleteCurrentAccount();
+                      onClose();
+                    } catch (err) {
+                      setErrorMessage(err instanceof Error ? err.message : 'Account deletion failed.');
+                    } finally {
+                      setBusyPlan(null);
+                      setConfirmDelete(false);
+                    }
+                  }}
+                  className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-rose-700"
+                >
+                  Confirm Delete Account
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(false)}
+                  className="text-[11px] font-semibold text-slate-500"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>

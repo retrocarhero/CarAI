@@ -1,3 +1,5 @@
+import { requireAuthenticatedUser } from './auth.ts';
+import { checkVehiclePaidAccess } from './entitlements.ts';
 import type {
   GeminiGenerateContentResponse,
   PremiumFullBuyingGuide,
@@ -217,125 +219,18 @@ export async function generateTop3Checks(input: BuyingGuidePromptInput): Promise
   }
 }
 
-interface SupabaseAuthUser {
-  id?: string;
-  email?: string;
-  app_metadata?: Record<string, unknown>;
-}
-
 /**
- * Verifies paid subscriber entitlement strictly server-side using Supabase Auth `/auth/v1/user`
- * and `app_metadata` (NEVER trusting user-editable `user_metadata` or client flags).
+ * Verifies paid subscriber entitlement via the single authoritative `_shared/entitlements.ts`
+ * resolver (enforcing `plan_expires_at`, Buyer Pass credits / unlocked VRMs, and Trade Pro cap).
  */
-export async function verifyPaidGuideEntitlement(req: Request): Promise<boolean> {
-  const authHeader = req.headers.get('Authorization')?.trim();
-  if (!authHeader || !authHeader.toLowerCase().startsWith('bearer ')) {
-    return false;
-  }
-
-  const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim().replace(/\/+$/, '');
-  const apiKey =
-    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() ||
-    Deno.env.get('SUPABASE_ANON_KEY')?.trim();
-
-  if (!supabaseUrl || !apiKey) {
-    return false;
-  }
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4000);
-
-  try {
-    const res = await fetch(`${supabaseUrl}/auth/v1/user`, {
-      method: 'GET',
-      signal: controller.signal,
-      headers: {
-        Authorization: authHeader,
-        apikey: apiKey,
-      },
-    });
-
-    if (!res.ok) return false;
-    const user = (await res.json().catch(() => null)) as SupabaseAuthUser | null;
-    if (!user?.id) return false;
-
-    // 1. Check server-controlled app_metadata claims (never user_metadata)
-    const appMeta = user.app_metadata ?? {};
-    const plan = typeof appMeta.plan === 'string' ? appMeta.plan.toLowerCase() : '';
-    const tier = typeof appMeta.tier === 'string' ? appMeta.tier.toLowerCase() : '';
-    const subStatus =
-      typeof appMeta.subscription_status === 'string'
-        ? appMeta.subscription_status.toLowerCase()
-        : '';
-    const role = typeof appMeta.role === 'string' ? appMeta.role.toLowerCase() : '';
-
-    if (
-      plan === 'buyer_pass' ||
-      plan === 'trade_pro' ||
-      plan === 'pro' ||
-      plan === 'paid' ||
-      plan === 'trader' ||
-      tier === 'buyer_pass' ||
-      tier === 'trade_pro' ||
-      tier === 'pro' ||
-      tier === 'paid' ||
-      subStatus === 'active' ||
-      subStatus === 'trialing' ||
-      appMeta.premium_guides === true ||
-      appMeta.buyer_pass === true ||
-      appMeta.trade_pro === true ||
-      role === 'admin'
-    ) {
-      return true;
-    }
-
-    // 1b. Also check `profiles.plan_tier` (buyer_pass / trade_pro) if profiles table exists
-    const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim();
-    if (serviceKey) {
-      try {
-        const profileRes = await fetch(
-          `${supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(user.id)}&select=plan_tier&limit=1`,
-          {
-            method: 'GET',
-            headers: {
-              apikey: serviceKey,
-              Authorization: `Bearer ${serviceKey}`,
-              Accept: 'application/json',
-            },
-          },
-        );
-        if (profileRes.ok) {
-          const rows = (await profileRes.json().catch(() => [])) as Array<{ plan_tier?: string }>;
-          const profileTier = rows[0]?.plan_tier?.toLowerCase() ?? '';
-          if (profileTier === 'buyer_pass' || profileTier === 'trade_pro') {
-            return true;
-          }
-        }
-      } catch {
-        // Ignore if profiles table does not exist yet
-      }
-    }
-
-    // 2. Optional server-side allowlist for owner/QA testing (e.g. PREMIUM_ALLOWLIST_EMAILS)
-    const allowlistRaw = Deno.env.get('PREMIUM_ALLOWLIST_EMAILS')?.trim();
-    if (allowlistRaw && user.email) {
-      const allowed = new Set(
-        allowlistRaw
-          .split(',')
-          .map((e) => e.trim().toLowerCase())
-          .filter(Boolean),
-      );
-      if (allowed.has(user.email.toLowerCase())) {
-        return true;
-      }
-    }
-
-    return false;
-  } catch {
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
+export async function verifyPaidGuideEntitlement(
+  req: Request,
+  normalisedVrm?: string,
+): Promise<boolean> {
+  const auth = await requireAuthenticatedUser(req);
+  if (!auth.ok) return false;
+  const access = await checkVehiclePaidAccess(auth.user, normalisedVrm ?? '');
+  return access.allowed;
 }
 
 interface CachedGuideRow {

@@ -1,4 +1,5 @@
 import { errorResponse, jsonResponse } from '../_shared/cors.ts';
+import { getSupabaseServerConfig } from '../_shared/auth.ts';
 
 function hexFromBytes(bytes: Uint8Array): string {
   return Array.from(bytes)
@@ -15,7 +16,7 @@ function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-async function verifyStripeSignature(
+export async function verifyStripeSignature(
   rawBody: string,
   sigHeader: string,
   secret: string,
@@ -49,67 +50,13 @@ async function verifyStripeSignature(
   return constantTimeEqual(expected, v1);
 }
 
-async function updateProfileEntitlement(
-  userId: string,
-  patch: Record<string, unknown>,
-): Promise<void> {
-  const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim().replace(/\/+$/, '');
-  const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim();
-  if (!supabaseUrl || !serviceKey) return;
-
-  await fetch(`${supabaseUrl}/rest/v1/profiles?on_conflict=id`, {
-    method: 'POST',
-    headers: {
-      apikey: serviceKey,
-      Authorization: `Bearer ${serviceKey}`,
-      'Content-Type': 'application/json',
-      Prefer: 'resolution=merge-duplicates,return=minimal',
-    },
-    body: JSON.stringify({
-      id: userId,
-      ...patch,
-      updated_at: new Date().toISOString(),
-    }),
-  });
-}
-
-async function recordBillingEvent(
-  eventId: string,
-  userId: string | null,
-  eventType: string,
-  planTier: string | null,
-  payload: unknown,
-): Promise<boolean> {
-  const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim().replace(/\/+$/, '');
-  const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim();
-  if (!supabaseUrl || !serviceKey) return true;
-
-  const res = await fetch(`${supabaseUrl}/rest/v1/billing_events`, {
-    method: 'POST',
-    headers: {
-      apikey: serviceKey,
-      Authorization: `Bearer ${serviceKey}`,
-      'Content-Type': 'application/json',
-      Prefer: 'return=minimal',
-    },
-    body: JSON.stringify({
-      event_id: eventId,
-      provider: 'stripe',
-      user_id: userId,
-      event_type: eventType,
-      plan_tier: planTier,
-      payload,
-    }),
-  });
-  // HTTP 409 means event_id already processed (idempotent duplicate)
-  return res.status !== 409;
-}
-
 /**
- * Stripe Webhook handler: verifies HMAC-SHA256 Stripe-Signature and automatically
- * updates `public.profiles.plan_tier` when Buyer Pass or Trade Pro checkouts succeed
- * or subscriptions cancel.
- * Required secret: STRIPE_WEBHOOK_SECRET (whsec_...)
+ * Atomic, fail-closed Stripe Webhook handler (Audit Finding #2).
+ * - Verifies HMAC-SHA256 Stripe-Signature.
+ * - Executes entitlement update + billing_events idempotency record inside ONE Postgres
+ *   transaction via `process_stripe_billing_event` RPC.
+ * - Returns HTTP 500 on any DB error so Stripe retries automatically and no paid customer
+ *   is ever left without access.
  */
 Deno.serve(async (req: Request): Promise<Response> => {
   if (req.method !== 'POST') {
@@ -121,6 +68,11 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return errorResponse('STRIPE_WEBHOOK_SECRET is not configured.', 500);
   }
 
+  const cfg = getSupabaseServerConfig();
+  if (!cfg?.serviceKey) {
+    return errorResponse('SUPABASE_SERVICE_ROLE_KEY is not configured.', 500);
+  }
+
   const sigHeader = req.headers.get('stripe-signature') ?? '';
   const rawBody = await req.text();
   const valid = await verifyStripeSignature(rawBody, sigHeader, webhookSecret);
@@ -128,51 +80,90 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return errorResponse('Invalid Stripe webhook signature.', 400);
   }
 
-  const event = JSON.parse(rawBody) as {
+  let event: {
     id: string;
     type: string;
     data?: { object?: Record<string, unknown> };
   };
+  try {
+    event = JSON.parse(rawBody);
+  } catch {
+    return errorResponse('Invalid JSON webhook payload.', 400);
+  }
+
   const obj = event.data?.object ?? {};
   const metadata = (obj.metadata as Record<string, unknown> | undefined) ?? {};
   const userId =
     (typeof metadata.user_id === 'string' && metadata.user_id) ||
     (typeof obj.client_reference_id === 'string' && obj.client_reference_id) ||
     null;
-  const planTier =
+
+  const customerId = typeof obj.customer === 'string' ? obj.customer : null;
+  const subscriptionId =
+    typeof obj.subscription === 'string'
+      ? obj.subscription
+      : event.type.startsWith('customer.subscription.') && typeof obj.id === 'string'
+        ? obj.id
+        : null;
+
+  const metaPlan =
     metadata.plan_tier === 'trade_pro' || metadata.plan_tier === 'buyer_pass'
       ? metadata.plan_tier
       : null;
 
-  const isFresh = await recordBillingEvent(event.id, userId, event.type, planTier, event);
-  if (!isFresh) {
-    return jsonResponse({ received: true, duplicate: true });
-  }
+  let planTier: string | null = null;
+  let creditsDelta = 0;
+  let planExpiresAt: string | null = null;
 
-  if (event.type === 'checkout.session.completed' && userId) {
-    const resolvedTier = planTier ?? (obj.mode === 'subscription' ? 'trade_pro' : 'buyer_pass');
-    await updateProfileEntitlement(userId, {
-      plan_tier: resolvedTier,
-      billing_provider: 'stripe',
-      stripe_customer_id: typeof obj.customer === 'string' ? obj.customer : null,
-      stripe_subscription_id: typeof obj.subscription === 'string' ? obj.subscription : null,
-      ...(resolvedTier === 'buyer_pass' ? { buyer_pass_credits: 3 } : {}),
-    });
-  } else if (event.type === 'customer.subscription.deleted' && userId) {
-    await updateProfileEntitlement(userId, {
-      plan_tier: 'free',
-      stripe_subscription_id: null,
-      plan_expires_at: new Date().toISOString(),
-    });
-  } else if (event.type === 'customer.subscription.updated' && userId) {
+  if (event.type === 'checkout.session.completed') {
+    // Only grant entitlement once Stripe confirms payment_status is paid (or no_payment_required)
+    const paymentStatus = typeof obj.payment_status === 'string' ? obj.payment_status : 'paid';
+    if (paymentStatus !== 'paid' && paymentStatus !== 'no_payment_required') {
+      return jsonResponse({ received: true, skipped: 'unpaid_session' });
+    }
+    planTier = metaPlan ?? (obj.mode === 'subscription' ? 'trade_pro' : 'buyer_pass');
+    creditsDelta = planTier === 'buyer_pass' ? 3 : 0;
+  } else if (event.type === 'customer.subscription.deleted') {
+    planTier = 'free';
+    planExpiresAt = new Date().toISOString();
+  } else if (event.type === 'customer.subscription.updated') {
     const status = typeof obj.status === 'string' ? obj.status : '';
     const active = status === 'active' || status === 'trialing';
-    await updateProfileEntitlement(userId, {
-      plan_tier: active ? planTier ?? 'trade_pro' : 'free',
-      billing_provider: 'stripe',
-      stripe_subscription_id: typeof obj.id === 'string' ? obj.id : null,
-    });
+    planTier = active ? metaPlan ?? 'trade_pro' : 'free';
+    if (typeof obj.current_period_end === 'number' && Number.isFinite(obj.current_period_end)) {
+      planExpiresAt = new Date(obj.current_period_end * 1000).toISOString();
+    }
+  } else {
+    return jsonResponse({ received: true, ignored: event.type });
   }
 
-  return jsonResponse({ received: true });
+  const rpcRes = await fetch(`${cfg.supabaseUrl}/rest/v1/rpc/process_stripe_billing_event`, {
+    method: 'POST',
+    headers: {
+      apikey: cfg.serviceKey,
+      Authorization: `Bearer ${cfg.serviceKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      p_event_id: event.id,
+      p_user_id: userId,
+      p_stripe_customer_id: customerId,
+      p_stripe_subscription_id: subscriptionId,
+      p_event_type: event.type,
+      p_plan_tier: planTier,
+      p_credits_delta: creditsDelta,
+      p_plan_expires_at: planExpiresAt,
+      p_payload: event,
+    }),
+  });
+
+  if (!rpcRes.ok) {
+    const errText = await rpcRes.text().catch(() => '');
+    console.error('[stripe-webhook] Atomic RPC failed:', rpcRes.status, errText);
+    // Fail closed with HTTP 500 so Stripe automatically retries
+    return errorResponse('Failed to persist billing entitlement; retry requested.', 500);
+  }
+
+  const rpcResult = (await rpcRes.json().catch(() => ({ ok: true }))) as Record<string, unknown>;
+  return jsonResponse({ received: true, ...rpcResult });
 });

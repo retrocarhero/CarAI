@@ -19,6 +19,7 @@ interface ValuationOfferCardProps {
   canAccessPaid: boolean;
   onUnlock: () => void;
   onRetryProvenance: (itemId: string) => void;
+  onRevalueMileage: (itemId: string, actualMileage: number) => void;
 }
 
 interface DeductionLine {
@@ -47,8 +48,10 @@ export const ValuationOfferCard: FC<ValuationOfferCardProps> = ({
   canAccessPaid,
   onUnlock,
   onRetryProvenance,
+  onRevalueMileage,
 }) => {
   const [askingPriceRaw, setAskingPriceRaw] = useState('');
+  const [actualMileageRaw, setActualMileageRaw] = useState('');
   const [disabledIds, setDisabledIds] = useState<Record<string, boolean>>({});
   const [copied, setCopied] = useState(false);
 
@@ -358,9 +361,19 @@ export const ValuationOfferCard: FC<ValuationOfferCardProps> = ({
           Fetching official Auto Trader Retail, Private &amp; Trade valuations…
         </div>
       ) : valuation ? (
-        <div className="space-y-2">
+        <div className="space-y-2.5">
           {valuation.vehicleDesc && (
             <p className="text-xs font-semibold text-slate-600">{valuation.vehicleDesc}</p>
+          )}
+          {valuation.mileageAssumed && (
+            <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-950">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+              <span>
+                <strong>Assumed mileage ({valuation.mileageUsed.toLocaleString('en-GB')} mi):</strong>{' '}
+                No MOT odometer reading was available. Enter the car&apos;s real mileage below to
+                re-calculate an accurate valuation.
+              </span>
+            </div>
           )}
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             {[
@@ -383,6 +396,32 @@ export const ValuationOfferCard: FC<ValuationOfferCardProps> = ({
                 </div>
               </div>
             ))}
+          </div>
+
+          {/* Adjust Mileage & Re-Value */}
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            <input
+              type="text"
+              inputMode="numeric"
+              value={actualMileageRaw}
+              onChange={(e) => setActualMileageRaw(e.target.value.replace(/[^0-9]/g, ''))}
+              placeholder={`Adjust mileage (currently ${valuation.mileageUsed.toLocaleString('en-GB')} mi)`}
+              className="h-9 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-800 placeholder:font-sans placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={!actualMileageRaw || Number.parseInt(actualMileageRaw, 10) <= 0}
+              onClick={() => {
+                const parsed = Number.parseInt(actualMileageRaw, 10);
+                if (Number.isFinite(parsed) && parsed > 0) {
+                  onRevalueMileage(item.id, parsed);
+                }
+              }}
+              className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 text-xs font-bold text-blue-700 hover:bg-blue-100 disabled:opacity-40"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>Re-Value</span>
+            </button>
           </div>
         </div>
       ) : item.provenanceData?.sandboxBlockedRealPlate ? (

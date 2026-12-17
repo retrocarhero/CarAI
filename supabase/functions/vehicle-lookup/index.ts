@@ -1,4 +1,5 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
+import { checkUserRateLimit, logApiUsage, requireAuthenticatedUser } from '../_shared/auth.ts';
 import { getDvsaAccessToken } from '../_shared/dvsaAuth.ts';
 import { evaluateRedFlags } from '../_shared/redFlags.ts';
 import type {
@@ -274,6 +275,17 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   let body: VehicleLookupRequest;
+  const startedAt = Date.now();
+  const auth = await requireAuthenticatedUser(req);
+  if (!auth.ok) {
+    return errorResponse(auth.message, auth.status);
+  }
+
+  const withinLimit = await checkUserRateLimit(auth.user.id, 'vehicle-lookup', 120);
+  if (!withinLimit) {
+    return errorResponse('Hourly DVLA/DVSA lookup rate limit exceeded. Please wait before retrying.', 429);
+  }
+
   try {
     body = (await req.json()) as VehicleLookupRequest;
   } catch {
@@ -327,6 +339,14 @@ Deno.serve(async (req: Request): Promise<Response> => {
     }
 
     const result = await lookupSingleVehicle(clean);
+    await logApiUsage({
+      userId: auth.user.id,
+      functionName: 'vehicle-lookup',
+      provider: 'dvla_dvsa',
+      vrm: clean,
+      statusCode: 200,
+      latencyMs: Date.now() - startedAt,
+    });
     return jsonResponse(result);
   }
 

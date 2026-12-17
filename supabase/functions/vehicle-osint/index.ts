@@ -1,8 +1,9 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
+import { checkUserRateLimit, logApiUsage, requireAuthenticatedUser } from '../_shared/auth.ts';
+import { checkVehiclePaidAccess, commitVehicleCreditUnlock } from '../_shared/entitlements.ts';
 import {
   generateTop3Checks,
   getOrGeneratePremiumFullGuide,
-  verifyPaidGuideEntitlement,
 } from '../_shared/buyingGuide.ts';
 import type {
   GeminiGenerateContentResponse,
@@ -1290,6 +1291,17 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return errorResponse('Method not allowed. Use POST.', 405);
   }
 
+  const startedAt = Date.now();
+  const auth = await requireAuthenticatedUser(req);
+  if (!auth.ok) {
+    return errorResponse(auth.message, auth.status);
+  }
+
+  const withinLimit = await checkUserRateLimit(auth.user.id, 'vehicle-osint', 45);
+  if (!withinLimit) {
+    return errorResponse('Hourly Deep Web OSINT rate limit exceeded. Please try again later.', 429);
+  }
+
   const serperApiKey = Deno.env.get('SERPER_API_KEY');
   if (!serperApiKey) {
     return errorResponse('Server misconfiguration: SERPER_API_KEY is not set.', 500);
@@ -1949,11 +1961,12 @@ Deno.serve(async (req: Request): Promise<Response> => {
     osintSummary: executiveSummary,
   };
 
-  const [top3Checks, isPaidEntitled] = await Promise.all([
+  const [top3Checks, paidAccess] = await Promise.all([
     generateTop3Checks(guidePromptInput),
-    body.includeFullGuide === true ? verifyPaidGuideEntitlement(req) : Promise.resolve(false),
+    checkVehiclePaidAccess(auth.user, normalised),
   ]);
 
+  const isPaidEntitled = paidAccess.allowed;
   let premiumFullGuide: PremiumFullBuyingGuide | null = null;
   let guideCached = false;
 
@@ -1961,20 +1974,44 @@ Deno.serve(async (req: Request): Promise<Response> => {
     const fullResult = await getOrGeneratePremiumFullGuide(guidePromptInput, top3Checks);
     premiumFullGuide = fullResult.guide;
     guideCached = fullResult.cached;
+    if (premiumFullGuide && paidAccess.requiresCreditCommit) {
+      await commitVehicleCreditUnlock(auth.user.id, normalised, {
+        vin: discoveredVin,
+        make: body.vehicleContext?.make,
+        year: body.vehicleContext?.yearOfManufacture,
+      });
+    }
   }
+
+  // Server-side paywall enforcement (#26): strip full advert/sighting/photo URLs for non-entitled
+  // Free users while preserving exact `rawCounts`, executiveSummary, and free `top_3_checks`.
+  const safeAdverts = isPaidEntitled ? adverts : [];
+  const safeSightings = isPaidEntitled ? sightings : [];
+  const safeMentions = isPaidEntitled ? mentions : [];
+  const safePhotos = isPaidEntitled ? verifiedPhotos : [];
+
+  await logApiUsage({
+    userId: auth.user.id,
+    functionName: 'vehicle-osint',
+    provider: 'serper_gemini',
+    vrm: normalised,
+    statusCode: 200,
+    latencyMs: Date.now() - startedAt,
+    estCostPence: 2.5,
+  });
 
   const response: VehicleOsintResult = {
     vrm: formatted,
     normalisedVrm: normalised,
-    discoveredVin,
+    discoveredVin: isPaidEntitled ? discoveredVin : undefined,
     executiveSummary,
     top_3_checks: top3Checks,
     premium_full_guide: premiumFullGuide,
     ...(premiumFullGuide ? { guide_cached: guideCached } : {}),
-    adverts,
-    sightings,
-    mentions,
-    photos: verifiedPhotos,
+    adverts: safeAdverts,
+    sightings: safeSightings,
+    mentions: safeMentions,
+    photos: safePhotos,
     rawCounts: {
       organicConsidered: rawOrganics.length,
       organicRetained: adverts.length + sightings.length,

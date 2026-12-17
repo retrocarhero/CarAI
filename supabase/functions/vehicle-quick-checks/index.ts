@@ -1,4 +1,5 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
+import { checkUserRateLimit, logApiUsage, requireAuthenticatedUser } from '../_shared/auth.ts';
 import { generateTop3Checks } from '../_shared/buyingGuide.ts';
 import type { VehicleOsintRequest } from '../_shared/types.ts';
 import { formatUkVrm, isValidUkVrm, normaliseVrm } from '../_shared/vrm.ts';
@@ -27,6 +28,16 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   if (req.method !== 'POST') {
     return errorResponse('Method not allowed. Use POST.', 405);
+  }
+
+  const auth = await requireAuthenticatedUser(req);
+  if (!auth.ok) {
+    return errorResponse(auth.message, auth.status);
+  }
+
+  const withinLimit = await checkUserRateLimit(auth.user.id, 'vehicle-quick-checks', 90);
+  if (!withinLimit) {
+    return errorResponse('Hourly AI quick checks limit exceeded.', 429);
   }
 
   let body: QuickChecksRequest;
@@ -58,6 +69,16 @@ Deno.serve(async (req: Request): Promise<Response> => {
     processingMs: Date.now() - startedAt,
     generatedAt: new Date().toISOString(),
   };
+
+  await logApiUsage({
+    userId: auth.user.id,
+    functionName: 'vehicle-quick-checks',
+    provider: 'gemini',
+    vrm: normalised,
+    statusCode: 200,
+    latencyMs: Date.now() - startedAt,
+    estCostPence: 0.1,
+  });
 
   return jsonResponse(response);
 });

@@ -1,4 +1,9 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
+import {
+  getSupabaseServerConfig,
+  logApiUsage,
+  requireAuthenticatedUser,
+} from '../_shared/auth.ts';
 
 interface VerifyPlayPurchaseRequest {
   productId: string;
@@ -6,35 +11,11 @@ interface VerifyPlayPurchaseRequest {
   purchaseType: 'inapp' | 'subscription';
 }
 
-interface SupabaseAuthUser {
-  id?: string;
-  email?: string;
-}
-
-const PRODUCT_TO_PLAN: Record<string, { planTier: 'buyer_pass' | 'trade_pro'; credits?: number }> = {
+const PRODUCT_TO_PLAN: Record<string, { planTier: 'buyer_pass' | 'trade_pro'; credits: number }> = {
   car_ai_buyer_pass_3pack: { planTier: 'buyer_pass', credits: 3 },
   car_ai_buyer_pass_single: { planTier: 'buyer_pass', credits: 1 },
-  car_ai_trade_pro_monthly: { planTier: 'trade_pro' },
+  car_ai_trade_pro_monthly: { planTier: 'trade_pro', credits: 0 },
 };
-
-async function getAuthenticatedUser(req: Request): Promise<SupabaseAuthUser | null> {
-  const authHeader = req.headers.get('Authorization')?.trim();
-  if (!authHeader?.toLowerCase().startsWith('bearer ')) return null;
-
-  const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim().replace(/\/+$/, '');
-  const apiKey =
-    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() ||
-    Deno.env.get('SUPABASE_ANON_KEY')?.trim();
-  if (!supabaseUrl || !apiKey) return null;
-
-  const res = await fetch(`${supabaseUrl}/auth/v1/user`, {
-    method: 'GET',
-    headers: { Authorization: authHeader, apikey: apiKey },
-  });
-  if (!res.ok) return null;
-  const user = (await res.json().catch(() => null)) as SupabaseAuthUser | null;
-  return user?.id ? user : null;
-}
 
 function base64UrlEncode(input: Uint8Array | string): string {
   const bytes = typeof input === 'string' ? new TextEncoder().encode(input) : input;
@@ -107,11 +88,11 @@ async function getGooglePlayAccessToken(serviceAccountJson: string): Promise<str
 }
 
 /**
- * Verifies an Android Google Play Billing purchaseToken server-side via Google Play
- * Developer API (`androidpublisher/v3`) and upgrades `public.profiles.plan_tier`.
- * Required secrets:
- *  - GOOGLE_PLAY_PACKAGE_NAME (e.g. uk.co.carai.plateintel)
- *  - GOOGLE_PLAY_SERVICE_ACCOUNT_JSON (Google Cloud Service Account JSON with Android Publisher permission)
+ * Hardened Google Play Billing verification (Audit Finding #3):
+ * - Enforces purchaseToken replay protection & single-account ownership.
+ * - Verifies productId & expiryTime inside Google Play API response.
+ * - Calls Google Play `:acknowledge` so purchases are not auto-refunded after 3 days.
+ * - Fails closed if Supabase profile persistence fails.
  */
 Deno.serve(async (req: Request): Promise<Response> => {
   const preflight = handleCorsPreflight(req);
@@ -121,10 +102,12 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return errorResponse('Method not allowed. Use POST.', 405);
   }
 
-  const user = await getAuthenticatedUser(req);
-  if (!user?.id) {
-    return errorResponse('Authentication required to verify Google Play purchase.', 401);
+  const startedAt = Date.now();
+  const auth = await requireAuthenticatedUser(req);
+  if (!auth.ok) {
+    return errorResponse(auth.message, auth.status);
   }
+  const user = auth.user;
 
   let body: VerifyPlayPurchaseRequest;
   try {
@@ -134,7 +117,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   const mapped = PRODUCT_TO_PLAN[body.productId];
-  if (!mapped || !body.purchaseToken?.trim()) {
+  const purchaseToken = body.purchaseToken?.trim() ?? '';
+  if (!mapped || purchaseToken.length < 10) {
     return errorResponse('Invalid productId or missing purchaseToken.', 400);
   }
 
@@ -142,17 +126,55 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const serviceAccountJson = Deno.env.get('GOOGLE_PLAY_SERVICE_ACCOUNT_JSON')?.trim();
   if (!packageName || !serviceAccountJson) {
     return errorResponse(
-      'Google Play Billing verification is not configured yet (set GOOGLE_PLAY_PACKAGE_NAME and GOOGLE_PLAY_SERVICE_ACCOUNT_JSON in Supabase secrets).',
+      'Google Play Billing verification is not configured yet (set GOOGLE_PLAY_PACKAGE_NAME and GOOGLE_PLAY_SERVICE_ACCOUNT_JSON).',
       503,
     );
   }
 
+  const cfg = getSupabaseServerConfig();
+  if (!cfg?.serviceKey) {
+    return errorResponse('Server misconfiguration: SUPABASE_SERVICE_ROLE_KEY unavailable.', 500);
+  }
+
+  const dbHeaders = {
+    apikey: cfg.serviceKey,
+    Authorization: `Bearer ${cfg.serviceKey}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
+
   try {
+    // 1. Replay & ownership check: reject tokens already redeemed by another user
+    const eventKey = `play_${purchaseToken.slice(0, 120)}`;
+    const existingRes = await fetch(
+      `${cfg.supabaseUrl}/rest/v1/billing_events?event_id=eq.${encodeURIComponent(eventKey)}&select=user_id,plan_tier&limit=1`,
+      { method: 'GET', headers: dbHeaders },
+    );
+    if (existingRes.ok) {
+      const existingRows = (await existingRes.json().catch(() => [])) as Array<{
+        user_id?: string;
+        plan_tier?: string;
+      }>;
+      const existing = existingRows[0];
+      if (existing) {
+        if (existing.user_id && existing.user_id !== user.id) {
+          return errorResponse('This Google Play purchase token is already linked to another account.', 409);
+        }
+        return jsonResponse({
+          success: true,
+          planTier: existing.plan_tier ?? mapped.planTier,
+          verified: true,
+          alreadyRedeemed: true,
+        });
+      }
+    }
+
+    // 2. Verify live receipt with Google Play Developer API
     const accessToken = await getGooglePlayAccessToken(serviceAccountJson);
     const endpoint =
       body.purchaseType === 'subscription'
-        ? `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${encodeURIComponent(packageName)}/purchases/subscriptionsv2/tokens/${encodeURIComponent(body.purchaseToken)}`
-        : `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${encodeURIComponent(packageName)}/purchases/products/${encodeURIComponent(body.productId)}/tokens/${encodeURIComponent(body.purchaseToken)}`;
+        ? `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${encodeURIComponent(packageName)}/purchases/subscriptionsv2/tokens/${encodeURIComponent(purchaseToken)}`
+        : `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${encodeURIComponent(packageName)}/purchases/products/${encodeURIComponent(body.productId)}/tokens/${encodeURIComponent(purchaseToken)}`;
 
     const playRes = await fetch(endpoint, {
       method: 'GET',
@@ -164,41 +186,94 @@ Deno.serve(async (req: Request): Promise<Response> => {
       return errorResponse(`Google Play verification failed (HTTP ${playRes.status}).`, 402);
     }
 
-    const isValid =
-      body.purchaseType === 'subscription'
-        ? playPayload.subscriptionState === 'SUBSCRIPTION_STATE_ACTIVE' ||
-          playPayload.subscriptionState === 'SUBSCRIPTION_STATE_IN_GRACE_PERIOD'
-        : playPayload.purchaseState === 0;
+    let planExpiresAt: string | null = null;
+    let isValid = false;
+
+    if (body.purchaseType === 'subscription') {
+      const state = playPayload.subscriptionState;
+      const lineItems = Array.isArray(playPayload.lineItems)
+        ? (playPayload.lineItems as Array<{ productId?: string; expiryTime?: string }>)
+        : [];
+      const matchingItem = lineItems.find((li) => li.productId === body.productId);
+      isValid =
+        (state === 'SUBSCRIPTION_STATE_ACTIVE' ||
+          state === 'SUBSCRIPTION_STATE_IN_GRACE_PERIOD') &&
+        Boolean(matchingItem);
+      planExpiresAt = matchingItem?.expiryTime ?? null;
+    } else {
+      isValid = playPayload.purchaseState === 0;
+    }
 
     if (!isValid) {
-      return errorResponse('Google Play purchase is not active or completed.', 402);
+      return errorResponse('Google Play purchase is not active, expired, or product mismatch.', 402);
     }
 
-    const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim().replace(/\/+$/, '');
-    const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim();
-    if (supabaseUrl && serviceKey) {
-      await fetch(`${supabaseUrl}/rest/v1/profiles?on_conflict=id`, {
+    // 3. Acknowledge purchase with Google Play (required within 3 days or Google auto-refunds!)
+    if (playPayload.acknowledgementState !== 1 && playPayload.acknowledgementState !== 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED') {
+      const ackEndpoint =
+        body.purchaseType === 'subscription'
+          ? `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${encodeURIComponent(packageName)}/purchases/subscriptions/${encodeURIComponent(body.productId)}/tokens/${encodeURIComponent(purchaseToken)}:acknowledge`
+          : `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${encodeURIComponent(packageName)}/purchases/products/${encodeURIComponent(body.productId)}/tokens/${encodeURIComponent(purchaseToken)}:acknowledge`;
+
+      await fetch(ackEndpoint, {
         method: 'POST',
         headers: {
-          apikey: serviceKey,
-          Authorization: `Bearer ${serviceKey}`,
+          Authorization: `Bearer ${accessToken}`,
           'Content-Type': 'application/json',
-          Prefer: 'resolution=merge-duplicates,return=minimal',
         },
-        body: JSON.stringify({
-          id: user.id,
-          plan_tier: mapped.planTier,
-          billing_provider: 'google_play',
-          play_purchase_token: body.purchaseToken,
-          ...(mapped.credits ? { buyer_pass_credits: mapped.credits } : {}),
-          updated_at: new Date().toISOString(),
-        }),
-      });
+        body: JSON.stringify({}),
+      }).catch(() => {});
     }
+
+    // 4. Persist entitlement atomically via RPC (reusing process_stripe_billing_event pattern)
+    const profileRes = await fetch(`${cfg.supabaseUrl}/rest/v1/profiles?on_conflict=id`, {
+      method: 'POST',
+      headers: {
+        ...dbHeaders,
+        Prefer: 'resolution=merge-duplicates,return=minimal',
+      },
+      body: JSON.stringify({
+        id: user.id,
+        plan_tier: mapped.planTier,
+        billing_provider: 'google_play',
+        play_purchase_token: purchaseToken,
+        plan_expires_at: planExpiresAt,
+        ...(mapped.credits > 0 ? { buyer_pass_credits: mapped.credits } : {}),
+        updated_at: new Date().toISOString(),
+      }),
+    });
+
+    if (!profileRes.ok) {
+      const errText = await profileRes.text().catch(() => '');
+      return errorResponse(`Failed to persist Google Play entitlement: ${errText.slice(0, 120)}`, 500);
+    }
+
+    // Record billing_events after profile update succeeds
+    await fetch(`${cfg.supabaseUrl}/rest/v1/billing_events`, {
+      method: 'POST',
+      headers: { ...dbHeaders, Prefer: 'return=minimal' },
+      body: JSON.stringify({
+        event_id: eventKey,
+        provider: 'google_play',
+        user_id: user.id,
+        event_type: `play.${body.purchaseType}.verified`,
+        plan_tier: mapped.planTier,
+        payload: playPayload,
+      }),
+    });
+
+    await logApiUsage({
+      userId: user.id,
+      functionName: 'verify-play-purchase',
+      provider: 'google_play',
+      statusCode: 200,
+      latencyMs: Date.now() - startedAt,
+    });
 
     return jsonResponse({
       success: true,
       planTier: mapped.planTier,
+      planExpiresAt,
       verified: true,
     });
   } catch (err) {

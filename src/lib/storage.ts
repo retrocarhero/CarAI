@@ -1,13 +1,17 @@
 import type { ScanBatchItem, ScanHistoryEntry } from '../types/plateIntel';
 import { formatUkVrm } from './vrm';
 
-const STORAGE_KEY = 'plateintel.scan_history.v1';
+const STORAGE_KEY_PREFIX = 'carai.scan_history.v2.';
 const MAX_HISTORY_ENTRIES = 100;
 
-export function loadScanHistory(): ScanHistoryEntry[] {
+function historyKeyForUser(userId?: string | null): string {
+  return `${STORAGE_KEY_PREFIX}${userId || 'anon'}`;
+}
+
+export function loadScanHistory(userId?: string | null): ScanHistoryEntry[] {
   if (typeof window === 'undefined') return [];
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = window.localStorage.getItem(historyKeyForUser(userId));
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
@@ -17,11 +21,11 @@ export function loadScanHistory(): ScanHistoryEntry[] {
   }
 }
 
-export function saveScanHistory(entries: ScanHistoryEntry[]): void {
+export function saveScanHistory(entries: ScanHistoryEntry[], userId?: string | null): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(
-      STORAGE_KEY,
+      historyKeyForUser(userId),
       JSON.stringify(entries.slice(0, MAX_HISTORY_ENTRIES)),
     );
   } catch (err) {
@@ -32,13 +36,22 @@ export function saveScanHistory(entries: ScanHistoryEntry[]): void {
 export function upsertScanHistoryEntry(
   existing: ScanHistoryEntry[],
   item: ScanBatchItem,
+  userId?: string | null,
+  cloudReportId?: string | null,
 ): ScanHistoryEntry[] {
   const dvla = item.vehicleData?.dvla ?? null;
   const dvsa = item.vehicleData?.dvsa ?? null;
   const flags = item.vehicleData?.redFlags ?? [];
+  const isPaid = Boolean(
+    (item.provenanceData?.provenance && !item.provenanceData.sandboxMode) ||
+      (item.salvageData && !item.salvageData.sandboxMode) ||
+      item.osintData?.premium_full_guide,
+  );
 
   const entry: ScanHistoryEntry = {
-    id: `${item.candidate.normalised}-${Date.now()}`,
+    id: cloudReportId || `${item.candidate.normalised}-${Date.now()}`,
+    cloudReportId: cloudReportId ?? undefined,
+    isPaid,
     vrm: item.candidate.formatted || formatUkVrm(item.candidate.normalised),
     normalisedVrm: item.candidate.normalised,
     scannedAt: item.completedAt ?? new Date().toISOString(),
@@ -55,25 +68,28 @@ export function upsertScanHistoryEntry(
     source: item.candidate.source,
   };
 
-  // Deduplicate by normalisedVrm, keeping the freshest scan at top
-  const filtered = existing.filter((e) => e.normalisedVrm !== entry.normalisedVrm);
+  // Preserve immutable paid snapshots; deduplicate only free scans per VRM
+  const filtered = isPaid
+    ? existing.filter((e) => e.id !== entry.id)
+    : existing.filter((e) => e.isPaid || e.normalisedVrm !== entry.normalisedVrm);
   const next = [entry, ...filtered].slice(0, MAX_HISTORY_ENTRIES);
-  saveScanHistory(next);
+  saveScanHistory(next, userId);
   return next;
 }
 
 export function deleteHistoryEntry(
   existing: ScanHistoryEntry[],
   id: string,
+  userId?: string | null,
 ): ScanHistoryEntry[] {
   const next = existing.filter((entry) => entry.id !== id);
-  saveScanHistory(next);
+  saveScanHistory(next, userId);
   return next;
 }
 
-export function clearScanHistory(): void {
+export function clearScanHistory(userId?: string | null): void {
   if (typeof window === 'undefined') return;
-  window.localStorage.removeItem(STORAGE_KEY);
+  window.localStorage.removeItem(historyKeyForUser(userId));
 }
 
 export function buildDossierMarkdown(entry: {

@@ -209,15 +209,24 @@ export const AuthScreen: FC = () => {
           </form>
         </div>
 
-        {/* Connected Project Verification Pill */}
-        <div className="flex items-center justify-center">
-          <span className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-[11px] font-medium text-slate-500 shadow-2xs">
-            <span className="h-2 w-2 rounded-full bg-emerald-500" />
-            <span>
-              Supabase Auth · <strong className="font-mono text-slate-700">{projectRef ?? 'not set'}</strong>
+        {/* Privacy & Data Retention Notice (#19) */}
+        <p className="px-2 text-center text-[11px] leading-relaxed text-slate-400">
+          By signing in, you agree to Car AI&apos;s Terms &amp; UK GDPR Privacy Notice. Vehicle
+          lookups query DVLA, DVSA, One Auto API, Serper &amp; Gemini. You can permanently delete
+          your account and stored reports anytime from Account &amp; Billing inside the app.
+        </p>
+
+        {/* Connected Project Verification Pill (Dev only) */}
+        {import.meta.env.DEV && (
+          <div className="flex items-center justify-center">
+            <span className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-[11px] font-medium text-slate-500 shadow-2xs">
+              <span className="h-2 w-2 rounded-full bg-emerald-500" />
+              <span>
+                Supabase Auth · <strong className="font-mono text-slate-700">{projectRef ?? 'not set'}</strong>
+              </span>
             </span>
-          </span>
-        </div>
+          </div>
+        )}
       </div>
     </div>
   );

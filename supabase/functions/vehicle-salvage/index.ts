@@ -1,4 +1,14 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
+import {
+  checkUserRateLimit,
+  getSupabaseServerConfig,
+  logApiUsage,
+  requireAuthenticatedUser,
+} from '../_shared/auth.ts';
+import {
+  checkVehiclePaidAccess,
+  commitVehicleCreditUnlock,
+} from '../_shared/entitlements.ts';
 import type {
   SalvageCheckRequest,
   SalvageCheckResponse,
@@ -7,18 +17,15 @@ import type {
 
 const DEFAULT_ONE_AUTO_API_BASE_URL = 'https://api.oneautoapi.com';
 const SANDBOX_TEST_VRMS = new Set(['AB21ABC']);
-const CLEAN_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days for clean (no salvage) records
+const CLEAN_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours max for negative salvage checks (#10)
 const ONE_AUTO_TIMEOUT_MS = 15_000;
-const AUTH_TIMEOUT_MS = 5_000;
-
-interface SupabaseAuthUser {
-  id?: string;
-  email?: string;
-  app_metadata?: Record<string, unknown>;
-}
+const RATE_LIMIT_PER_HOUR = 60;
 
 interface SalvageCacheRow {
   vrm: string;
+  vin?: string | null;
+  make?: string | null;
+  year_of_manufacture?: number | null;
   salvage_found: boolean;
   records: SalvageRecord[] | null;
   checked_at: string;
@@ -33,7 +40,6 @@ interface RawOneAutoSalvageRecord {
   secondary_damage_desc?: string | null;
   salvage_auction_location?: string | null;
   external_image_urls?: unknown;
-  // Secondary fallbacks in case of alternate response casing
   record_id?: string | number;
   recordId?: string | number;
   lot_desc?: string | null;
@@ -60,180 +66,21 @@ interface RawOneAutoSalvageResponse {
   } | null;
 }
 
-type EntitlementResult =
-  | { ok: true; userId: string }
-  | { ok: false; status: 401 | 403; message: string };
-
-const PAID_PLAN_VALUES = new Set([
-  'buyer_pass',
-  'trade_pro',
-  'pro',
-  'paid',
-  'trader',
-]);
-
 function normalizeVrm(raw: string): string {
   return raw.trim().toUpperCase().replace(/\s+/g, '');
 }
 
-/**
- * Verifies the caller's Supabase JWT server-side via `/auth/v1/user` and checks
- * server-controlled `app_metadata` for `buyer_pass` or `trade_pro` entitlement
- * (NEVER trusts user-editable `user_metadata` or client-supplied plan flags).
- */
-async function verifySalvageEntitlement(req: Request): Promise<EntitlementResult> {
-  const authHeader = req.headers.get('Authorization')?.trim();
-  if (!authHeader || !authHeader.toLowerCase().startsWith('bearer ')) {
-    return {
-      ok: false,
-      status: 401,
-      message: 'Authentication required. Sign in to access salvage auction checks.',
-    };
-  }
-
-  const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim().replace(/\/+$/, '');
-  const apiKey =
-    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() ||
-    Deno.env.get('SUPABASE_ANON_KEY')?.trim();
-
-  if (!supabaseUrl || !apiKey) {
-    return {
-      ok: false,
-      status: 401,
-      message: 'Server authentication configuration is unavailable.',
-    };
-  }
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), AUTH_TIMEOUT_MS);
-
-  try {
-    const res = await fetch(`${supabaseUrl}/auth/v1/user`, {
-      method: 'GET',
-      signal: controller.signal,
-      headers: {
-        Authorization: authHeader,
-        apikey: apiKey,
-      },
-    });
-
-    if (!res.ok) {
-      return {
-        ok: false,
-        status: 401,
-        message: 'Invalid or expired session token. Please sign in again.',
-      };
-    }
-
-    const user = (await res.json().catch(() => null)) as SupabaseAuthUser | null;
-    if (!user?.id) {
-      return {
-        ok: false,
-        status: 401,
-        message: 'Unable to verify authenticated user.',
-      };
-    }
-
-    const appMeta = user.app_metadata ?? {};
-    const plan = typeof appMeta.plan === 'string' ? appMeta.plan.toLowerCase() : '';
-    const tier = typeof appMeta.tier === 'string' ? appMeta.tier.toLowerCase() : '';
-    const subStatus =
-      typeof appMeta.subscription_status === 'string'
-        ? appMeta.subscription_status.toLowerCase()
-        : '';
-    const role = typeof appMeta.role === 'string' ? appMeta.role.toLowerCase() : '';
-    const entitlements = Array.isArray(appMeta.entitlements)
-      ? appMeta.entitlements
-          .filter((e): e is string => typeof e === 'string')
-          .map((e) => e.toLowerCase())
-      : [];
-
-    const hasPaidClaim =
-      PAID_PLAN_VALUES.has(plan) ||
-      PAID_PLAN_VALUES.has(tier) ||
-      entitlements.includes('buyer_pass') ||
-      entitlements.includes('trade_pro') ||
-      appMeta.buyer_pass === true ||
-      appMeta.trade_pro === true ||
-      subStatus === 'active' ||
-      subStatus === 'trialing' ||
-      role === 'admin';
-
-    if (hasPaidClaim) {
-      return { ok: true, userId: user.id };
-    }
-
-    // Check `profiles.plan_tier` (buyer_pass / trade_pro) via service_role if profiles table exists
-    const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim();
-    if (serviceKey) {
-      try {
-        const profileRes = await fetch(
-          `${supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(user.id)}&select=plan_tier&limit=1`,
-          {
-            method: 'GET',
-            headers: {
-              apikey: serviceKey,
-              Authorization: `Bearer ${serviceKey}`,
-              Accept: 'application/json',
-            },
-          },
-        );
-        if (profileRes.ok) {
-          const rows = (await profileRes.json().catch(() => [])) as Array<{ plan_tier?: string }>;
-          const profileTier = rows[0]?.plan_tier?.toLowerCase() ?? '';
-          if (PAID_PLAN_VALUES.has(profileTier)) {
-            return { ok: true, userId: user.id };
-          }
-        }
-      } catch {
-        // Ignore if profiles table does not exist yet
-      }
-    }
-
-    // Optional server-side allowlist for owner/QA testing
-    const allowlistRaw = Deno.env.get('PREMIUM_ALLOWLIST_EMAILS')?.trim();
-    if (allowlistRaw && user.email) {
-      const allowed = new Set(
-        allowlistRaw
-          .split(',')
-          .map((e) => e.trim().toLowerCase())
-          .filter(Boolean),
-      );
-      if (allowed.has(user.email.toLowerCase())) {
-        return { ok: true, userId: user.id };
-      }
-    }
-
-    return {
-      ok: false,
-      status: 403,
-      message:
-        'Paid entitlement (buyer_pass or trade_pro) is required for UK salvage auction checks.',
-    };
-  } catch {
-    return {
-      ok: false,
-      status: 401,
-      message: 'Failed to verify authentication token.',
-    };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 async function readSalvageCache(vrm: string): Promise<SalvageCacheRow | null> {
-  const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim().replace(/\/+$/, '');
-  const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim();
-  if (!supabaseUrl || !serviceKey) return null;
+  const cfg = getSupabaseServerConfig();
+  if (!cfg?.serviceKey) return null;
 
-  const url = `${supabaseUrl}/rest/v1/vehicle_salvage_cache?vrm=eq.${encodeURIComponent(vrm)}&select=vrm,salvage_found,records,checked_at&limit=1`;
-
+  const url = `${cfg.supabaseUrl}/rest/v1/vehicle_salvage_cache?vrm=eq.${encodeURIComponent(vrm)}&select=vrm,vin,make,year_of_manufacture,salvage_found,records,checked_at&limit=1`;
   try {
     const res = await fetch(url, {
       method: 'GET',
       headers: {
-        apikey: serviceKey,
-        Authorization: `Bearer ${serviceKey}`,
+        apikey: cfg.serviceKey,
+        Authorization: `Bearer ${cfg.serviceKey}`,
         Accept: 'application/json',
       },
     });
@@ -247,30 +94,31 @@ async function readSalvageCache(vrm: string): Promise<SalvageCacheRow | null> {
 
 async function upsertSalvageCache(payload: {
   vrm: string;
+  vin: string | null;
+  make: string | null;
+  year_of_manufacture: number | null;
   salvage_found: boolean;
   records: SalvageRecord[];
   raw_response: unknown;
   checked_at: string;
 }): Promise<void> {
-  const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim().replace(/\/+$/, '');
-  const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim();
-  if (!supabaseUrl || !serviceKey) return;
+  const cfg = getSupabaseServerConfig();
+  if (!cfg?.serviceKey) return;
 
-  const url = `${supabaseUrl}/rest/v1/vehicle_salvage_cache?on_conflict=vrm`;
-
+  const url = `${cfg.supabaseUrl}/rest/v1/vehicle_salvage_cache?on_conflict=vrm`;
   try {
     await fetch(url, {
       method: 'POST',
       headers: {
-        apikey: serviceKey,
-        Authorization: `Bearer ${serviceKey}`,
+        apikey: cfg.serviceKey,
+        Authorization: `Bearer ${cfg.serviceKey}`,
         'Content-Type': 'application/json',
         Prefer: 'resolution=merge-duplicates,return=minimal',
       },
       body: JSON.stringify(payload),
     });
   } catch {
-    // Cache write error should not fail an already-fetched salvage lookup
+    // Non-blocking cache write
   }
 }
 
@@ -338,6 +186,26 @@ function mapSalvageRecords(rawRecords: RawOneAutoSalvageRecord[]): SalvageRecord
   });
 }
 
+function cacheIdentityMatches(
+  row: SalvageCacheRow,
+  reqMeta: { vin?: string; make?: string; year?: number },
+): boolean {
+  if (reqMeta.vin && row.vin && reqMeta.vin.toUpperCase() !== row.vin.toUpperCase()) {
+    return false;
+  }
+  if (reqMeta.make && row.make && reqMeta.make.toUpperCase() !== row.make.toUpperCase()) {
+    return false;
+  }
+  if (
+    typeof reqMeta.year === 'number' &&
+    typeof row.year_of_manufacture === 'number' &&
+    reqMeta.year !== row.year_of_manufacture
+  ) {
+    return false;
+  }
+  return true;
+}
+
 Deno.serve(async (req: Request): Promise<Response> => {
   const preflight = handleCorsPreflight(req);
   if (preflight) return preflight;
@@ -346,6 +214,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return errorResponse('Method not allowed. Use POST.', 405);
   }
 
+  const startedAt = Date.now();
   const rawBaseUrl = (
     Deno.env.get('ONE_AUTO_API_BASE_URL')?.trim().replace(/^["']|["']$/g, '') ||
     DEFAULT_ONE_AUTO_API_BASE_URL
@@ -353,22 +222,6 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const baseUrl = rawBaseUrl.replace(/\/carguide\/salvagecheck(\/v\d+)?$/i, '');
   const isSandboxMode = baseUrl.toLowerCase().includes('sandbox.oneautoapi.com');
 
-  // 1. Verify Supabase JWT + paid entitlement (buyer_pass / trade_pro) on Production.
-  // Bypassed ONLY when ONE_AUTO_API_BASE_URL targets sandbox.oneautoapi.com for dev testing (e.g. AB21 ABC).
-  if (!isSandboxMode) {
-    const entitlement = await verifySalvageEntitlement(req);
-    if (!entitlement.ok) {
-      return jsonResponse(
-        {
-          success: false,
-          error: entitlement.message,
-        },
-        entitlement.status,
-      );
-    }
-  }
-
-  // 2. Parse & normalize VRM
   let body: SalvageCheckRequest;
   try {
     body = (await req.json()) as SalvageCheckRequest;
@@ -381,10 +234,19 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return errorResponse('Provide a valid UK vehicle registration mark (vrm).', 400);
   }
 
-  // One Auto API Sandbox returns the exact same hardcoded CAT S dummy lot (York, 12,345 mi)
-  // for EVERY registration. Never attach that fictional CAT S record to real vehicles.
+  const cleanVin =
+    typeof body.vin === 'string' && /^[A-HJ-NPR-Z0-9]{17}$/i.test(body.vin.trim())
+      ? body.vin.trim().toUpperCase()
+      : undefined;
+  const cleanMake = typeof body.make === 'string' && body.make.trim() ? body.make.trim().toUpperCase() : undefined;
+  const cleanYear =
+    typeof body.yearOfManufacture === 'number' && Number.isFinite(body.yearOfManufacture)
+      ? Math.round(body.yearOfManufacture)
+      : undefined;
+
+  // Sandbox safeguard: never attach fictional CAT S dummy lots to real UK plates
   if (isSandboxMode && !SANDBOX_TEST_VRMS.has(vrm)) {
-    const response: SalvageCheckResponse = {
+    return jsonResponse({
       success: true,
       vrm,
       cached: false,
@@ -392,49 +254,71 @@ Deno.serve(async (req: Request): Promise<Response> => {
       records: [],
       checkedAt: new Date().toISOString(),
       sandboxMode: true,
-    };
-    return jsonResponse(response);
+    } satisfies SalvageCheckResponse);
   }
 
-  // 3. Check vehicle_salvage_cache first (skipped in sandbox mode so mock data never pollutes production cache)
-  const cachedRow = isSandboxMode ? null : await readSalvageCache(vrm);
-  if (cachedRow) {
-    // Historical salvage auction lots never disappear -> return permanently cached records
-    if (cachedRow.salvage_found) {
-      const records = Array.isArray(cachedRow.records) ? cachedRow.records : [];
-      const response: SalvageCheckResponse = {
-        success: true,
-        vrm,
-        cached: true,
-        salvageFound: true,
-        records,
-        checkedAt: cachedRow.checked_at,
-      };
-      return jsonResponse(response);
+  // Unified authentication, rate limiting & paid credit verification (Production)
+  let authedUserId: string | null = null;
+  let requiresCreditCommit = false;
+
+  if (!isSandboxMode) {
+    const auth = await requireAuthenticatedUser(req);
+    if (!auth.ok) {
+      return jsonResponse({ success: false, error: auth.message }, auth.status);
+    }
+    authedUserId = auth.user.id;
+
+    const withinLimit = await checkUserRateLimit(authedUserId, 'vehicle-salvage', RATE_LIMIT_PER_HOUR);
+    if (!withinLimit) {
+      return errorResponse('Hourly salvage lookup rate limit exceeded. Please try again later.', 429);
     }
 
-    // Clean check (< 30 days old) -> return cached clean result immediately
-    const checkedAtMs = Date.parse(cachedRow.checked_at);
-    if (Number.isFinite(checkedAtMs) && Date.now() - checkedAtMs < CLEAN_CACHE_TTL_MS) {
-      const response: SalvageCheckResponse = {
-        success: true,
-        vrm,
-        cached: true,
-        salvageFound: false,
-        records: [],
-        checkedAt: cachedRow.checked_at,
-      };
-      return jsonResponse(response);
+    const access = await checkVehiclePaidAccess(auth.user, vrm);
+    if (!access.allowed) {
+      return jsonResponse({ success: false, error: access.reason }, 403);
+    }
+    requiresCreditCommit = access.requiresCreditCommit;
+  }
+
+  // Check vehicle_salvage_cache with identity verification (prevents cherished plate transfer bleed)
+  if (!isSandboxMode) {
+    const cachedRow = await readSalvageCache(vrm);
+    if (cachedRow && cacheIdentityMatches(cachedRow, { vin: cleanVin, make: cleanMake, year: cleanYear })) {
+      const checkedAtMs = Date.parse(cachedRow.checked_at);
+      const isFresh =
+        cachedRow.salvage_found ||
+        (Number.isFinite(checkedAtMs) && Date.now() - checkedAtMs < CLEAN_CACHE_TTL_MS);
+
+      if (isFresh) {
+        if (requiresCreditCommit && authedUserId) {
+          await commitVehicleCreditUnlock(authedUserId, vrm, {
+            vin: cleanVin,
+            make: cleanMake,
+            year: cleanYear,
+          });
+        }
+        return jsonResponse({
+          success: true,
+          vrm,
+          cached: true,
+          salvageFound: cachedRow.salvage_found,
+          records: Array.isArray(cachedRow.records) ? cachedRow.records : [],
+          checkedAt: cachedRow.checked_at,
+        } satisfies SalvageCheckResponse);
+      }
     }
   }
 
-  // 4. Cache miss -> call One Auto API SalvageGuide (/carguide/salvagecheck/v2)
   const oneAutoApiKey = Deno.env.get('ONE_AUTO_API_KEY')?.trim().replace(/^["']|["']$/g, '');
   if (!oneAutoApiKey) {
     return errorResponse('Server misconfiguration: ONE_AUTO_API_KEY is not set.', 500);
   }
 
-  const endpoint = `${baseUrl}/carguide/salvagecheck/v2?vehicle_registration_mark=${encodeURIComponent(vrm)}`;
+  // Prefer VIN endpoint when a 17-char VIN is known on production (eliminates plate transfer errors!)
+  const endpoint =
+    !isSandboxMode && cleanVin
+      ? `${baseUrl}/carguide/salvagecheckfromvin/v2?vehicle_identification_number=${encodeURIComponent(cleanVin)}`
+      : `${baseUrl}/carguide/salvagecheck/v2?vehicle_registration_mark=${encodeURIComponent(vrm)}`;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ONE_AUTO_TIMEOUT_MS);
@@ -449,9 +333,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
       },
     });
 
-    const rawPayload = (await apiRes.json().catch(() => null)) as
-      | RawOneAutoSalvageResponse
-      | null;
+    const rawPayload = (await apiRes.json().catch(() => null)) as RawOneAutoSalvageResponse | null;
 
     if (!apiRes.ok) {
       const detail =
@@ -459,6 +341,17 @@ Deno.serve(async (req: Request): Promise<Response> => {
         rawPayload?.message ??
         rawPayload?.error ??
         `One Auto API SalvageGuide returned HTTP ${apiRes.status}`;
+
+      await logApiUsage({
+        userId: authedUserId,
+        functionName: 'vehicle-salvage',
+        provider: 'oneauto_salvageguide',
+        vrm,
+        statusCode: apiRes.status,
+        latencyMs: Date.now() - startedAt,
+      });
+
+      // Failed provider call: DO NOT deduct Buyer Pass credit!
       return jsonResponse(
         {
           success: false,
@@ -481,14 +374,35 @@ Deno.serve(async (req: Request): Promise<Response> => {
       records.length > 0 || Boolean(rawPayload?.result?.salvage_auction_record_found);
     const checkedAt = new Date().toISOString();
 
-    // 5. Upsert result into vehicle_salvage_cache (production only)
     if (!isSandboxMode) {
+      // Commit Buyer Pass credit / Trade Pro usage ONLY after live One Auto API succeeds
+      if (requiresCreditCommit && authedUserId) {
+        await commitVehicleCreditUnlock(authedUserId, vrm, {
+          vin: cleanVin,
+          make: cleanMake,
+          year: cleanYear,
+        });
+      }
+
       await upsertSalvageCache({
         vrm,
+        vin: cleanVin ?? null,
+        make: cleanMake ?? null,
+        year_of_manufacture: cleanYear ?? null,
         salvage_found: salvageFound,
         records,
         raw_response: rawPayload,
         checked_at: checkedAt,
+      });
+
+      await logApiUsage({
+        userId: authedUserId,
+        functionName: 'vehicle-salvage',
+        provider: 'oneauto_salvageguide',
+        vrm,
+        statusCode: 200,
+        latencyMs: Date.now() - startedAt,
+        estCostPence: 50,
       });
     }
 

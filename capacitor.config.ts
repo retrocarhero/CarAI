@@ -1,7 +1,7 @@
 import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
-  appId: 'uk.plateintel.scanner',
+  appId: 'uk.co.carai.app',
   appName: 'Car AI',
   webDir: 'dist',
   backgroundColor: '#F5F7FB',

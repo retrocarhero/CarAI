@@ -1,6 +1,7 @@
 import { jsPDF } from 'jspdf';
 import type { ScanBatchItem } from '../types/plateIntel';
 import { computeVehicleInsights } from './vehicleInsights';
+import { computeUnifiedVerdict } from './vehicleVerdict';
 import { buildVehicleTimelineEvents } from '../components/VehicleTimeline';
 import { loadViewingState } from './viewingCopilot';
 import { exportBinaryPdf } from './mediaInput';
@@ -224,14 +225,7 @@ export async function exportBrandedPdfReport(item: ScanBatchItem): Promise<void>
       .join(' ') || 'UK Vehicle Intelligence Report';
 
   const latestOdo = motTests.find((t) => typeof t.odometerValue === 'number');
-  const criticalCount = redFlags.filter((f) => f.severity === 'critical').length;
-  const warningCount = redFlags.filter((f) => f.severity === 'warning').length;
-  const liveSalvageHit = Boolean(item.salvageData?.salvageFound && !item.salvageData.sandboxMode);
-  const liveProvAlert = Boolean(
-    prov &&
-      !item.provenanceData?.sandboxMode &&
-      (prov.financeCount > 0 || prov.stolenCount > 0 || prov.writeOffCount > 0 || prov.isScrapped),
-  );
+  const verdict = computeUnifiedVerdict(item);
 
   // ============================================================================
   // 1. BRANDED HEADER & UK YELLOW PLATE BADGE
@@ -302,27 +296,20 @@ export async function exportBrandedPdfReport(item: ScanBatchItem): Promise<void>
     spacingAfter: 3,
   });
 
-  // Verdict Banner
+  // Unified Verdict Banner (#11, #14)
   const verdictBg =
-    criticalCount > 0 || liveSalvageHit || liveProvAlert
+    verdict.level === 'critical'
       ? RED_BG
-      : warningCount > 0
+      : verdict.level === 'warning' || verdict.level === 'incomplete'
         ? AMBER_BG
         : GREEN_BG;
   const verdictTx =
-    criticalCount > 0 || liveSalvageHit || liveProvAlert
+    verdict.level === 'critical'
       ? RED_TX
-      : warningCount > 0
+      : verdict.level === 'warning' || verdict.level === 'incomplete'
         ? AMBER_TX
         : GREEN_TX;
-  const verdictTitle =
-    liveSalvageHit || liveProvAlert
-      ? 'HIGH RISK ALERT - Official Salvage or Provenance Marker Detected'
-      : criticalCount > 0
-        ? `VERDICT: ${criticalCount} Critical Risk${criticalCount === 1 ? '' : 's'} Detected - Inspect Carefully`
-        : warningCount > 0
-          ? `VERDICT: ${warningCount} Advisory Notice${warningCount === 1 ? '' : 's'} Recorded`
-          : 'VERDICT: All Automated DVLA & MOT Checks Clear';
+  const verdictTitle = `VERDICT: ${verdict.headline}`;
 
   doc.setFillColor(...verdictBg);
   doc.setDrawColor(...verdictTx);

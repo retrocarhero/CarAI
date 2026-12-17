@@ -1,41 +1,103 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { supabase } from './supabaseClient';
 import type { PlanTier } from '../types/plateIntel';
 
 export interface UserBillingProfile {
   planTier: PlanTier;
+  effectivePaid: boolean;
   buyerPassCredits: number;
+  tradeProUsed: number;
+  tradeProLimit: number;
+  planExpiresAt: string | null;
+  unlockedVrms: string[];
   billingProvider: string | null;
 }
 
+interface PlayBillingPluginInterface {
+  purchase(options: { productId: string; purchaseType: 'inapp' | 'subscription' }): Promise<{
+    purchaseToken: string;
+    productId: string;
+  }>;
+  restorePurchases(): Promise<{
+    purchases: Array<{ productId: string; purchaseToken: string; purchaseType: 'inapp' | 'subscription' }>;
+  }>;
+  manageSubscriptions(): Promise<void>;
+}
+
+const PlayBilling = registerPlugin<PlayBillingPluginInterface>('PlayBilling');
+
+const DEFAULT_PROFILE: UserBillingProfile = {
+  planTier: 'free',
+  effectivePaid: false,
+  buyerPassCredits: 0,
+  tradeProUsed: 0,
+  tradeProLimit: 40,
+  planExpiresAt: null,
+  unlockedVrms: [],
+  billingProvider: null,
+};
+
+/**
+ * Fetches the authoritative user entitlement from `account-entitlement` Edge Function
+ * (falling back to `public.profiles` if the Edge Function isn't deployed yet) so UI
+ * and backend entitlement checks always stay 100% consistent (#5, #18).
+ */
 export async function fetchUserBillingProfile(userId: string): Promise<UserBillingProfile> {
-  if (!supabase || !userId) {
-    return { planTier: 'free', buyerPassCredits: 0, billingProvider: null };
+  if (!supabase || !userId) return DEFAULT_PROFILE;
+
+  try {
+    const { data, error } = await supabase.functions.invoke<{
+      success?: boolean;
+      entitlement?: {
+        planTier: PlanTier;
+        effectivePaid: boolean;
+        buyerPassCredits: number;
+        tradeProUsed: number;
+        tradeProLimit: number;
+        planExpiresAt: string | null;
+        unlockedVrms: string[];
+      };
+    }>('account-entitlement', { method: 'POST', body: {} });
+
+    if (!error && data?.success && data.entitlement) {
+      return {
+        ...data.entitlement,
+        billingProvider: null,
+      };
+    }
+  } catch {
+    // Fallback to direct profiles read
   }
 
   try {
     const { data, error } = await supabase
       .from('profiles')
-      .select('plan_tier, buyer_pass_credits, billing_provider')
+      .select('plan_tier, buyer_pass_credits, billing_provider, plan_expires_at')
       .eq('id', userId)
       .maybeSingle();
 
-    if (error || !data) {
-      return { planTier: 'free', buyerPassCredits: 0, billingProvider: null };
-    }
+    if (error || !data) return DEFAULT_PROFILE;
 
-    const tier =
-      data.plan_tier === 'trade_pro' || data.plan_tier === 'buyer_pass'
+    const expiresAt = typeof data.plan_expires_at === 'string' ? data.plan_expires_at : null;
+    const isExpired = expiresAt ? Date.parse(expiresAt) < Date.now() : false;
+    const tier: PlanTier =
+      !isExpired && (data.plan_tier === 'trade_pro' || data.plan_tier === 'buyer_pass')
         ? data.plan_tier
         : 'free';
+    const credits = typeof data.buyer_pass_credits === 'number' ? data.buyer_pass_credits : 0;
 
     return {
       planTier: tier,
-      buyerPassCredits: typeof data.buyer_pass_credits === 'number' ? data.buyer_pass_credits : 0,
+      effectivePaid: tier === 'trade_pro' || (tier === 'buyer_pass' && credits > 0),
+      buyerPassCredits: credits,
+      tradeProUsed: 0,
+      tradeProLimit: 40,
+      planExpiresAt: expiresAt,
+      unlockedVrms: [],
       billingProvider: typeof data.billing_provider === 'string' ? data.billing_provider : null,
     };
   } catch {
-    return { planTier: 'free', buyerPassCredits: 0, billingProvider: null };
+    return DEFAULT_PROFILE;
   }
 }
 
@@ -48,8 +110,8 @@ export interface StartUpgradeResult {
 
 /**
  * Starts the platform-appropriate upgrade flow:
- * - On Web: invokes `billing-checkout` Edge Function -> Stripe Checkout redirect
- * - On Android (Capacitor): invokes Google Play Billing bridge -> `verify-play-purchase` Edge Function
+ * - On Android (Capacitor): invokes native Google Play Billing plugin -> `verify-play-purchase`
+ * - On Web: invokes `billing-checkout` -> Stripe Checkout redirect
  */
 export async function startPlanUpgrade(
   plan: 'buyer_pass' | 'trade_pro',
@@ -63,31 +125,17 @@ export async function startPlanUpgrade(
   if (isNativeAndroid) {
     const productId =
       plan === 'trade_pro' ? 'car_ai_trade_pro_monthly' : 'car_ai_buyer_pass_3pack';
-    const playBridge = (
-      window as unknown as {
-        CarAiPlayBilling?: {
-          purchase: (id: string) => Promise<{ purchaseToken: string }>;
-        };
-      }
-    ).CarAiPlayBilling;
+    const purchaseType = plan === 'trade_pro' ? 'subscription' : 'inapp';
 
-    if (!playBridge?.purchase) {
-      return {
-        started: false,
-        provider: 'google_play',
-        message: `Google Play Billing SKU "${productId}" is ready on the server (verify-play-purchase). Upload your signed .aab to Play Console Internal Testing to trigger live Play purchase sheets.`,
-      };
-    }
-
-    const { purchaseToken } = await playBridge.purchase(productId);
+    const purchase = await PlayBilling.purchase({ productId, purchaseType });
     const { data, error } = await supabase.functions.invoke<{
       success: boolean;
       error?: string;
     }>('verify-play-purchase', {
       body: {
-        productId,
-        purchaseToken,
-        purchaseType: plan === 'trade_pro' ? 'subscription' : 'inapp',
+        productId: purchase.productId || productId,
+        purchaseToken: purchase.purchaseToken,
+        purchaseType,
       },
     });
 
@@ -102,7 +150,6 @@ export async function startPlanUpgrade(
     };
   }
 
-  // Web -> Stripe Checkout Session
   const { data, error } = await supabase.functions.invoke<{
     success?: boolean;
     url?: string;
@@ -141,4 +188,38 @@ export async function startPlanUpgrade(
     redirectUrl: data.url,
     message: 'Redirecting to secure Stripe Checkout…',
   };
+}
+
+export async function restoreAndroidPurchases(): Promise<number> {
+  if (!supabase || !Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') {
+    return 0;
+  }
+  const { purchases } = await PlayBilling.restorePurchases();
+  let restored = 0;
+  for (const p of purchases ?? []) {
+    const { data } = await supabase.functions.invoke<{ success?: boolean }>(
+      'verify-play-purchase',
+      { body: p },
+    );
+    if (data?.success) restored += 1;
+  }
+  return restored;
+}
+
+export async function openAndroidSubscriptionManager(): Promise<void> {
+  if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
+    await PlayBilling.manageSubscriptions();
+  }
+}
+
+export async function deleteCurrentAccount(): Promise<void> {
+  if (!supabase) throw new Error('Supabase client is not configured.');
+  const { data, error } = await supabase.functions.invoke<{
+    success?: boolean;
+    error?: string;
+  }>('delete-account', { method: 'POST', body: {} });
+  if (error || !data?.success) {
+    throw new Error(data?.error || error?.message || 'Unable to delete account right now.');
+  }
+  await supabase.auth.signOut({ scope: 'local' });
 }

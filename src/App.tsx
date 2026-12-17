@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useState, type DragEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState, type DragEvent } from 'react';
+import { App as CapacitorApp } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
 import type {
   ApiMode,
   AppScreen,
@@ -35,15 +37,27 @@ import {
 } from './lib/plateIntelApi';
 import { fetchVehicleSalvage } from './lib/vehicleSalvage';
 import { fetchVehicleProvenance } from './lib/vehicleProvenance';
-import { fetchUserBillingProfile } from './lib/billing';
+import { fetchUserBillingProfile, type UserBillingProfile } from './lib/billing';
+import {
+  deleteCloudFreeReport,
+  fetchCloudReports,
+  saveCloudReportSnapshot,
+} from './lib/cloudReports';
 import { getPlanCapabilities } from './lib/planAccess';
+import { supabase } from './lib/supabaseClient';
 import {
   loadTradeWatchlist,
   toggleWatchlistVehicle,
   type TradeWatchlistItem,
 } from './lib/tradeWatchlist';
 import { useAuth } from './contexts/AuthContext';
-import { PaywallModal } from './components/PaywallModal';
+
+const LazyPaywallModal = lazy(() =>
+  import('./components/PaywallModal').then((m) => ({ default: m.PaywallModal })),
+);
+
+const MAX_BATCH_LOOKUPS = 10;
+const MAX_CONCURRENT_LOOKUPS = 3;
 import { DEMO_EXTRACTED_PLATES } from './lib/mockFixtures';
 import {
   clearScanHistory,
@@ -168,10 +182,20 @@ export function App() {
 
   const [apiMode, setApiMode] = useState<ApiMode>(() => loadSavedApiMode());
   const [activeScreen, setActiveScreenState] = useState<AppScreen>(() => readScreenFromHash());
-  const [planTier, setPlanTier] = useState<PlanTier>('free');
+  const [billingProfile, setBillingProfile] = useState<UserBillingProfile>({
+    planTier: 'free',
+    effectivePaid: false,
+    buyerPassCredits: 0,
+    tradeProUsed: 0,
+    tradeProLimit: 40,
+    planExpiresAt: null,
+    unlockedVrms: [],
+    billingProvider: null,
+  });
+  const planTier: PlanTier = billingProfile.planTier;
   const [paywallOpen, setPaywallOpen] = useState(false);
   const [paywallTargetItemId, setPaywallTargetItemId] = useState<string | null>(null);
-  const [watchlist, setWatchlist] = useState<TradeWatchlistItem[]>(() => loadTradeWatchlist());
+  const [watchlist, setWatchlist] = useState<TradeWatchlistItem[]>(() => loadTradeWatchlist(user?.id));
 
   const planCaps = useMemo(
     () => getPlanCapabilities(planTier, apiMode),
@@ -204,7 +228,7 @@ export function App() {
   const [candidates, setCandidates] = useState<PlateCandidate[]>([]);
   const [batchItems, setBatchItems] = useState<ScanBatchItem[]>([]);
   const [selectedBatchId, setSelectedBatchId] = useState<string | null>(null);
-  const [history, setHistory] = useState<ScanHistoryEntry[]>(() => loadScanHistory());
+  const [history, setHistory] = useState<ScanHistoryEntry[]>(() => loadScanHistory(user?.id));
   const [lastImage, setLastImage] = useState<OptimisedImageResult | null>(null);
   const [isExtracting, setIsExtracting] = useState(false);
   const [ocrError, setOcrError] = useState<string | null>(null);
@@ -218,34 +242,117 @@ export function App() {
     }, 3400);
   }, []);
 
-  // Load current user's subscription tier from public.profiles and handle Stripe return URL
+  const refreshEntitlement = useCallback(async () => {
+    if (!user?.id) return;
+    const profile = await fetchUserBillingProfile(user.id);
+    setBillingProfile(profile);
+  }, [user?.id]);
+
+  // Account isolation (#16), cloud report hydration (#15, #17), Realtime billing sync (#18) & Android lifecycle (#22)
   useEffect(() => {
     let active = true;
+
     if (!user?.id) {
-      setPlanTier('free');
+      setBillingProfile({
+        planTier: 'free',
+        effectivePaid: false,
+        buyerPassCredits: 0,
+        tradeProUsed: 0,
+        tradeProLimit: 40,
+        planExpiresAt: null,
+        unlockedVrms: [],
+        billingProvider: null,
+      });
+      setBatchItems([]);
+      setSelectedBatchId(null);
+      setCandidates([]);
+      setHistory([]);
+      setWatchlist([]);
       return;
     }
 
-    fetchUserBillingProfile(user.id).then((profile) => {
-      if (active) setPlanTier(profile.planTier);
+    // Hydrate user-scoped local caches immediately, then merge permanent cloud reports
+    setWatchlist(loadTradeWatchlist(user.id));
+    setHistory(loadScanHistory(user.id));
+
+    void fetchUserBillingProfile(user.id).then((profile) => {
+      if (active) setBillingProfile(profile);
     });
 
+    void fetchCloudReports(user.id).then((cloudEntries) => {
+      if (!active || cloudEntries.length === 0) return;
+      setHistory((localPrev) => {
+        const seen = new Set(cloudEntries.map((c) => c.id));
+        const merged = [
+          ...cloudEntries,
+          ...localPrev.filter((l) => !seen.has(l.id)),
+        ].slice(0, 100);
+        return merged;
+      });
+    });
+
+    // Subscribe to live Realtime updates on public.profiles so Stripe/Play upgrades reflect instantly
+    const realtimeChannel = supabase
+      ? supabase
+          .channel(`profile-entitlement-${user.id}`)
+          .on(
+            'postgres_changes',
+            {
+              event: 'UPDATE',
+              schema: 'public',
+              table: 'profiles',
+              filter: `id=eq.${user.id}`,
+            },
+            () => {
+              void fetchUserBillingProfile(user.id).then((p) => {
+                if (active) setBillingProfile(p);
+              });
+            },
+          )
+          .subscribe()
+      : null;
+
+    // Backoff polling after Stripe checkout return (?checkout=success)
+    const timers: number[] = [];
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
-      const checkoutStatus = params.get('checkout');
-      if (checkoutStatus === 'success') {
-        showToast('Payment received! Refreshing your upgraded Car AI plan…');
+      if (params.get('checkout') === 'success') {
+        showToast('Payment received! Syncing your upgraded Car AI plan…');
         window.history.replaceState(null, '', window.location.pathname + window.location.hash);
-        setTimeout(() => {
-          fetchUserBillingProfile(user.id).then((p) => {
-            if (active) setPlanTier(p.planTier);
-          });
-        }, 1800);
+        [1200, 3500, 7500, 14000].forEach((delay) => {
+          const id = window.setTimeout(() => {
+            void fetchUserBillingProfile(user.id).then((p) => {
+              if (active) setBillingProfile(p);
+            });
+          }, delay);
+          timers.push(id);
+        });
       }
+    }
+
+    // Refresh entitlement when Android app resumes from background (#22)
+    let appResumeCleanup: (() => void) | null = null;
+    if (Capacitor.isNativePlatform()) {
+      void CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+        if (isActive && active) {
+          void fetchUserBillingProfile(user.id).then((p) => {
+            if (active) setBillingProfile(p);
+          });
+        }
+      }).then((handle) => {
+        appResumeCleanup = () => {
+          void handle.remove();
+        };
+      });
     }
 
     return () => {
       active = false;
+      timers.forEach((t) => window.clearTimeout(t));
+      if (realtimeChannel && supabase) {
+        void supabase.removeChannel(realtimeChannel);
+      }
+      if (appResumeCleanup) appResumeCleanup();
     };
   }, [user?.id, showToast]);
 
@@ -262,10 +369,10 @@ export function App() {
             ? `Removed ${targetItem.candidate.formatted} from Trade Watchlist`
             : `Saved ${targetItem.candidate.formatted} to Trade Watchlist`,
         );
-        return toggleWatchlistVehicle(prev, targetItem);
+        return toggleWatchlistVehicle(prev, targetItem, user?.id);
       });
     },
-    [planCaps.canAccessTradePro, openPaywall, showToast],
+    [planCaps.canAccessTradePro, openPaywall, showToast, user?.id],
   );
 
   const handleToggleApiMode = useCallback(() => {
@@ -407,8 +514,13 @@ export function App() {
           const data = await fetchVehicleProvenance(
             item.candidate.normalised,
             latestMileage,
-            { mode },
+            {
+              mode,
+              make: resolvedVehicle?.dvla?.make ?? resolvedVehicle?.dvsa?.make,
+              yearOfManufacture: resolvedVehicle?.dvla?.yearOfManufacture,
+            },
           );
+          const stage: PipelineStageStatus = data.errors.length > 0 ? 'partial' : 'success';
           setBatchItems((prev) =>
             prev.map((row) =>
               row.id === item.id
@@ -416,12 +528,12 @@ export function App() {
                     ...row,
                     provenanceData: data,
                     provenanceError: null,
-                    stages: { ...row.stages, provenance: 'success' },
+                    stages: { ...row.stages, provenance: stage },
                   }
                 : row,
             ),
           );
-          return { data, stage: 'success', error: null };
+          return { data, stage, error: null };
         } catch (err) {
           const message =
             err instanceof Error ? err.message : 'Official provenance & valuation lookup failed.';
@@ -507,11 +619,14 @@ export function App() {
           if (
             resolvedVehicle?.dvla ||
             resolvedVehicle?.dvsa ||
-            resolvedOsint ||
+            mergedOsint ||
             salvageOutcome.data ||
             provenanceOutcome.data
           ) {
-            setHistory((histPrev) => upsertScanHistoryEntry(histPrev, finished));
+            setHistory((histPrev) => upsertScanHistoryEntry(histPrev, finished, user?.id));
+            if (user?.id) {
+              void saveCloudReportSnapshot(user.id, finished);
+            }
           }
 
           return finished;
@@ -525,8 +640,22 @@ export function App() {
     async (confirmed: PlateCandidate[]) => {
       if (confirmed.length === 0) return;
 
-      const newItems: ScanBatchItem[] = confirmed.map((candidate) => {
-        const allowPaid = planCaps.shouldAutoFetchPaidApis(candidate.normalised);
+      const capped = confirmed.slice(0, MAX_BATCH_LOOKUPS);
+      if (confirmed.length > MAX_BATCH_LOOKUPS) {
+        showToast(`Batch capped at ${MAX_BATCH_LOOKUPS} vehicles per run to protect API quotas.`);
+      }
+
+      const newItems: ScanBatchItem[] = capped.map((candidate) => {
+        // On multi-car batches (2+ vehicles), NEVER auto-fire paid One Auto API calls on
+        // background cars (#6, #21) — run free DVLA/MOT + Buy Score first, then let the user
+        // tap "Run Official Check" on the specific cars they want to spend a credit on!
+        const isSingleScan = capped.length === 1;
+        const alreadyUnlocked = billingProfile.unlockedVrms.includes(candidate.normalised);
+        const allowPaid =
+          (isSingleScan && planCaps.shouldAutoFetchPaidApis(candidate.normalised)) ||
+          alreadyUnlocked ||
+          candidate.normalised === 'AB21ABC';
+
         return {
           id: makeId('batch'),
           candidate: { ...candidate, confirmed: true },
@@ -556,17 +685,25 @@ export function App() {
       setSelectedBatchId((prev) => prev ?? newItems[0]?.id ?? null);
 
       const modeSnapshot = apiMode;
-      await Promise.allSettled(
-        newItems.map((item) =>
-          enrichSingleItem(
-            item,
-            modeSnapshot,
-            planCaps.shouldAutoFetchPaidApis(item.candidate.normalised),
-          ),
-        ),
+      // Concurrency-capped worker pool (max 3 simultaneous lookups, #23)
+      const queue = [...newItems];
+      const workers = Array.from(
+        { length: Math.min(MAX_CONCURRENT_LOOKUPS, queue.length) },
+        async () => {
+          while (queue.length > 0) {
+            const nextItem = queue.shift();
+            if (!nextItem) break;
+            const allowPaid = nextItem.stages.salvage === 'running';
+            await enrichSingleItem(nextItem, modeSnapshot, allowPaid);
+          }
+        },
       );
+      await Promise.allSettled(workers);
+      if (user?.id) {
+        void fetchUserBillingProfile(user.id).then(setBillingProfile);
+      }
     },
-    [apiMode, enrichSingleItem, planCaps],
+    [apiMode, billingProfile.unlockedVrms, enrichSingleItem, planCaps, showToast, user?.id],
   );
 
   /** Retry only Stage B (DVLA + DVSA) without disturbing existing OSINT results */
@@ -787,6 +924,158 @@ export function App() {
       }
     },
     [apiMode, batchItems],
+  );
+
+  /** Explicit user-triggered Official Paid Check (Experian + Auto Trader + SalvageGuide) (#6, #21) */
+  const handleRunPaidChecks = useCallback(
+    async (itemId: string) => {
+      const target = batchItems.find((b) => b.id === itemId);
+      if (!target) return;
+      if (target.stages.provenance === 'running' || target.stages.salvage === 'running') return;
+
+      if (!planCaps.canAccessBuyerPass) {
+        openPaywall(itemId);
+        return;
+      }
+
+      setBatchItems((prev) =>
+        prev.map((row) =>
+          row.id === itemId
+            ? {
+                ...row,
+                provenanceError: null,
+                salvageError: null,
+                stages: { ...row.stages, provenance: 'running', salvage: 'running' },
+              }
+            : row,
+        ),
+      );
+
+      const latestMileage = target.vehicleData?.dvsa?.motTests?.find(
+        (t) => typeof t.odometerValue === 'number' && t.odometerValue > 0,
+      )?.odometerValue;
+      const make = target.vehicleData?.dvla?.make ?? target.vehicleData?.dvsa?.make;
+      const year = target.vehicleData?.dvla?.yearOfManufacture;
+
+      const [provSettled, salvSettled] = await Promise.allSettled([
+        fetchVehicleProvenance(target.candidate.normalised, latestMileage, {
+          mode: apiMode,
+          make,
+          yearOfManufacture: year,
+        }),
+        fetchVehicleSalvage(target.candidate.normalised, {
+          mode: apiMode,
+          make,
+          yearOfManufacture: year,
+        }),
+      ]);
+
+      const provData = provSettled.status === 'fulfilled' ? provSettled.value : null;
+      const provErr =
+        provSettled.status === 'rejected'
+          ? provSettled.reason instanceof Error
+            ? provSettled.reason.message
+            : 'Provenance lookup failed.'
+          : null;
+      const salvData = salvSettled.status === 'fulfilled' ? salvSettled.value : null;
+      const salvErr =
+        salvSettled.status === 'rejected'
+          ? salvSettled.reason instanceof Error
+            ? salvSettled.reason.message
+            : 'Salvage lookup failed.'
+          : null;
+
+      setBatchItems((prev) =>
+        prev.map((row) => {
+          if (row.id !== itemId) return row;
+          const updated: ScanBatchItem = {
+            ...row,
+            provenanceData: provData ?? row.provenanceData,
+            provenanceError: provErr,
+            salvageData: salvData ?? row.salvageData,
+            salvageError: salvErr,
+            stages: {
+              ...row.stages,
+              provenance: provData
+                ? provData.errors.length > 0
+                  ? 'partial'
+                  : 'success'
+                : 'error',
+              salvage: salvData ? 'success' : 'error',
+            },
+            completedAt: new Date().toISOString(),
+          };
+          setHistory((histPrev) => upsertScanHistoryEntry(histPrev, updated, user?.id));
+          if (user?.id && (provData || salvData)) {
+            void saveCloudReportSnapshot(user.id, updated);
+          }
+          return updated;
+        }),
+      );
+
+      if (user?.id) {
+        void fetchUserBillingProfile(user.id).then(setBillingProfile);
+      }
+    },
+    [apiMode, batchItems, openPaywall, planCaps.canAccessBuyerPass, user?.id],
+  );
+
+  /** Re-runs valuation using buyer-supplied actual odometer mileage (#12) */
+  const handleRevalueMileage = useCallback(
+    async (itemId: string, actualMileage: number) => {
+      const target = batchItems.find((b) => b.id === itemId);
+      if (!target) return;
+      if (target.stages.provenance === 'running') return;
+
+      setBatchItems((prev) =>
+        prev.map((row) =>
+          row.id === itemId
+            ? { ...row, provenanceError: null, stages: { ...row.stages, provenance: 'running' } }
+            : row,
+        ),
+      );
+
+      try {
+        const provenanceData = await fetchVehicleProvenance(
+          target.candidate.normalised,
+          actualMileage,
+          {
+            mode: apiMode,
+            make: target.vehicleData?.dvla?.make ?? target.vehicleData?.dvsa?.make,
+            yearOfManufacture: target.vehicleData?.dvla?.yearOfManufacture,
+            forceLive: true,
+          },
+        );
+        setBatchItems((prev) =>
+          prev.map((row) => {
+            if (row.id !== itemId) return row;
+            const updated: ScanBatchItem = {
+              ...row,
+              provenanceData,
+              provenanceError: null,
+              stages: {
+                ...row.stages,
+                provenance: provenanceData.errors.length > 0 ? 'partial' : 'success',
+              },
+              completedAt: new Date().toISOString(),
+            };
+            setHistory((histPrev) => upsertScanHistoryEntry(histPrev, updated, user?.id));
+            return updated;
+          }),
+        );
+        showToast(`Valuation updated for ${actualMileage.toLocaleString('en-GB')} miles.`);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Re-valuation failed.';
+        setBatchItems((prev) =>
+          prev.map((row) =>
+            row.id === itemId
+              ? { ...row, provenanceError: message, stages: { ...row.stages, provenance: 'error' } }
+              : row,
+          ),
+        );
+      }
+    },
+    [apiMode, batchItems, showToast, user?.id],
   );
 
   /** Requests the Paid Full Buying Guide (server-verified entitlement + cached in vehicle_buying_guides) */
@@ -1118,6 +1407,7 @@ export function App() {
           isLiveConfigured={apiConnection.isLiveConfigured}
           onToggleApiMode={handleToggleApiMode}
           planTier={planTier}
+          buyerPassCredits={billingProfile.buyerPassCredits}
           onOpenPaywall={() => openPaywall()}
         />
 
@@ -1175,7 +1465,13 @@ export function App() {
               apiMode={apiMode}
               canAccessBuyerPass={planCaps.canAccessBuyerPass}
               canAccessTradePro={planCaps.canAccessTradePro}
+              isVehicleUnlocked={Boolean(
+                selectedBatchItem &&
+                  billingProfile.unlockedVrms.includes(selectedBatchItem.candidate.normalised),
+              )}
               onOpenPaywall={() => openPaywall(selectedBatchItem?.id)}
+              onRunPaidCheck={handleRunPaidChecks}
+              onRevalueMileage={handleRevalueMileage}
               isWatchlisted={Boolean(
                 selectedBatchItem &&
                   watchlist.some(
@@ -1197,10 +1493,16 @@ export function App() {
             <HistoryScreen
               entries={history}
               onOpenEntry={handleOpenHistoryEntry}
-              onDeleteEntry={(id) => setHistory((prev) => deleteHistoryEntry(prev, id))}
+              onDeleteEntry={(id) => {
+                const entry = history.find((h) => h.id === id);
+                if (user?.id && entry?.cloudReportId && !entry.isPaid) {
+                  void deleteCloudFreeReport(user.id, entry.cloudReportId);
+                }
+                setHistory((prev) => deleteHistoryEntry(prev, id, user?.id));
+              }}
               onClearAll={() => {
-                clearScanHistory();
-                setHistory([]);
+                clearScanHistory(user?.id);
+                setHistory((prev) => prev.filter((e) => e.isPaid));
               }}
             />
           )}
@@ -1215,17 +1517,25 @@ export function App() {
           hasSelectedVehicle={selectedBatchItem !== null}
         />
 
-        {/* Automated Stripe (Web) / Google Play Billing (Android) Upgrade Paywall */}
-        <PaywallModal
-          open={paywallOpen}
-          currentPlan={planTier}
-          onClose={() => setPaywallOpen(false)}
-          onAlreadyEntitledRetry={
-            paywallTargetItemId
-              ? () => handleUnlockFullGuide(paywallTargetItemId)
-              : undefined
-          }
-        />
+        {/* Lazy-loaded Stripe (Web) / Google Play Billing (Android) Upgrade Paywall */}
+        {paywallOpen && (
+          <Suspense fallback={null}>
+            <LazyPaywallModal
+              open={paywallOpen}
+              currentPlan={planTier}
+              buyerPassCredits={billingProfile.buyerPassCredits}
+              tradeProUsed={billingProfile.tradeProUsed}
+              tradeProLimit={billingProfile.tradeProLimit}
+              onClose={() => setPaywallOpen(false)}
+              onRefreshEntitlement={refreshEntitlement}
+              onAlreadyEntitledRetry={
+                paywallTargetItemId
+                  ? () => handleUnlockFullGuide(paywallTargetItemId)
+                  : undefined
+              }
+            />
+          </Suspense>
+        )}
 
         {/* Clean Android Snackbar Toast above BottomNav */}
         {toastMessage && (

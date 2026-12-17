@@ -301,6 +301,9 @@ export interface SalvageRecord {
 
 export interface SalvageCheckRequest {
   vrm: string;
+  vin?: string;
+  make?: string;
+  yearOfManufacture?: number;
 }
 
 export interface SalvageCheckResponse {
@@ -415,6 +418,7 @@ export interface VehicleValuationData {
   provider: 'Auto Trader' | 'Brego';
   vehicleDesc: string | null;
   mileageUsed: number;
+  mileageAssumed?: boolean;
   retailValuation: number | null;
   privateValuation: number | null;
   partExchangeValuation: number | null;
@@ -424,6 +428,10 @@ export interface VehicleValuationData {
 export interface VehicleProvenanceRequest {
   vrm: string;
   currentMileage?: number;
+  vin?: string;
+  make?: string;
+  yearOfManufacture?: number;
+  forceLive?: boolean;
 }
 
 export interface VehicleProvenanceResponse {

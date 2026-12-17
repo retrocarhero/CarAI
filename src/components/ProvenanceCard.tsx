@@ -19,21 +19,35 @@ import type { ScanBatchItem } from '../types/plateIntel';
 interface ProvenanceCardProps {
   item: ScanBatchItem;
   canAccessPaid: boolean;
+  isVehicleUnlocked?: boolean;
   onUnlock: () => void;
+  onRunPaidCheck: (itemId: string) => void;
   onRetryProvenance: (itemId: string) => void;
 }
 
 export const ProvenanceCard: FC<ProvenanceCardProps> = ({
   item,
   canAccessPaid,
+  isVehicleUnlocked = false,
   onUnlock,
+  onRunPaidCheck,
   onRetryProvenance,
 }) => {
   const res = item.provenanceData;
   const prov = res?.provenance ?? null;
+  const partialErrors = res?.errors ?? [];
   const isLoading =
     item.stages.provenance === 'running' || item.stages.provenance === 'pending';
   const showLockedTeaser = !canAccessPaid && !prov && !isLoading;
+  const checkedTimeLabel = res?.checkedAt
+    ? new Date(res.checkedAt).toLocaleString('en-GB', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    : null;
 
   const hasCritical = Boolean(
     prov &&
@@ -80,6 +94,9 @@ export const ProvenanceCard: FC<ProvenanceCardProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5">
+          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600">
+            Official Bureau
+          </span>
           {res?.sandboxMode && (
             <span className="rounded-full bg-blue-50 px-2 py-0.5 text-[10px] font-bold text-blue-700 ring-1 ring-blue-200">
               Sandbox Mode
@@ -153,6 +170,30 @@ export const ProvenanceCard: FC<ProvenanceCardProps> = ({
               <div className="font-bold">Official Provenance check unavailable</div>
               <p className="break-words font-mono text-[11px] leading-relaxed text-amber-900">
                 {item.provenanceError || 'Unable to reach vehicle-provenance Edge Function.'}
+              </p>
+            </div>
+          </div>
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={() => onRetryProvenance(item.id)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-amber-600 px-3 text-xs font-bold text-white hover:bg-amber-700"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>Retry Provenance</span>
+            </button>
+          </div>
+        </div>
+      ) : partialErrors.length > 0 && !prov ? (
+        <div className="space-y-2.5">
+          <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-white/90 p-3 text-xs text-amber-950">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="font-bold">
+                Experian Provenance Incomplete — Do Not Assume Clear
+              </div>
+              <p className="break-words font-mono text-[11px] leading-relaxed text-amber-900">
+                {partialErrors.join(' | ')}
               </p>
             </div>
           </div>
@@ -407,9 +448,9 @@ export const ProvenanceCard: FC<ProvenanceCardProps> = ({
             </div>
           ))}
 
-          {/* VIN & Spec Strip from Experian */}
-          {(prov.vin || prov.transmission) && (
-            <div className="flex flex-wrap items-center gap-2 border-t border-slate-200/80 pt-2.5 text-[11px] text-slate-600">
+          {/* VIN, Spec & Freshness Timestamp Strip from Experian */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/80 pt-2.5 text-[11px] text-slate-600">
+            <div className="flex flex-wrap items-center gap-2">
               {prov.vin && (
                 <span className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2 py-0.5 font-mono font-bold text-slate-800">
                   <FileCheck2 className="h-3 w-3 text-slate-500" />
@@ -427,18 +468,31 @@ export const ProvenanceCard: FC<ProvenanceCardProps> = ({
                 </span>
               )}
             </div>
-          )}
+            {checkedTimeLabel && (
+              <span className="text-[10px] font-medium text-slate-400">
+                Checked {checkedTimeLabel}
+              </span>
+            )}
+          </div>
         </div>
       ) : (
-        <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
-          <span>Official provenance check has not run for this saved report yet.</span>
+        <div className="flex flex-col gap-2.5 rounded-2xl border border-blue-200/80 bg-blue-50/50 p-3.5 sm:flex-row sm:items-center sm:justify-between">
+          <div className="text-xs text-slate-700">
+            <div className="font-bold text-slate-900">
+              Confirm vehicle above, then run Official Provenance &amp; Salvage Check
+            </div>
+            <p className="mt-0.5 text-[11px] text-slate-600">
+              Runs live Experian Finance, Stolen (PNC), MIAFTR Write-Off, SalvageGuide &amp; Auto
+              Trader Valuation ({isVehicleUnlocked ? 'Already unlocked — 0 credits' : 'uses 1 report credit'}).
+            </p>
+          </div>
           <button
             type="button"
-            onClick={() => onRetryProvenance(item.id)}
-            className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-blue-600 px-3 text-xs font-bold text-white hover:bg-blue-700"
+            onClick={() => onRunPaidCheck(item.id)}
+            className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-4 text-xs font-bold text-white shadow-xs hover:bg-blue-700"
           >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>Run Check</span>
+            <ShieldCheck className="h-4 w-4" />
+            <span>{isVehicleUnlocked ? 'Load Official Check' : 'Run Official Check'}</span>
           </button>
         </div>
       )}

@@ -1,4 +1,5 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
+import { checkUserRateLimit, logApiUsage, requireAuthenticatedUser } from '../_shared/auth.ts';
 import type {
   ExtractedPlate,
   ExtractPlatesRequest,
@@ -68,6 +69,16 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   if (req.method !== 'POST') {
     return errorResponse('Method not allowed. Use POST.', 405);
+  }
+
+  const auth = await requireAuthenticatedUser(req);
+  if (!auth.ok) {
+    return errorResponse(auth.message, auth.status);
+  }
+
+  const withinLimit = await checkUserRateLimit(auth.user.id, 'extract-plates', 60);
+  if (!withinLimit) {
+    return errorResponse('Hourly camera OCR scan limit exceeded. Please try again shortly.', 429);
   }
 
   const geminiApiKey = Deno.env.get('GEMINI_API_KEY');
@@ -175,11 +186,21 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
     const plates = Array.from(deduped.values()).sort((a, b) => b.confidence - a.confidence);
 
+    const processingMs = Math.round(performance.now() - startedAt);
     const response: ExtractPlatesResponse = {
       plates,
       model: geminiModel,
-      processingMs: Math.round(performance.now() - startedAt),
+      processingMs,
     };
+
+    await logApiUsage({
+      userId: auth.user.id,
+      functionName: 'extract-plates',
+      provider: 'gemini_vision',
+      statusCode: 200,
+      latencyMs: processingMs,
+      estCostPence: 0.2,
+    });
 
     return jsonResponse(response);
   } catch (err) {

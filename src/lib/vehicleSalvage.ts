@@ -59,7 +59,12 @@ function getMockSalvageResponse(vrm: string): SalvageCheckResponse {
  */
 export async function fetchVehicleSalvage(
   vrm: string,
-  options?: { mode?: ApiMode },
+  options?: {
+    mode?: ApiMode;
+    vin?: string;
+    make?: string;
+    yearOfManufacture?: number;
+  },
 ): Promise<SalvageCheckResponse> {
   const normalized = normaliseVrm(vrm);
   if (normalized.length < 2) {
@@ -80,7 +85,12 @@ export async function fetchVehicleSalvage(
   const { data, error } = await supabase.functions.invoke<SalvageCheckResponse>(
     'vehicle-salvage',
     {
-      body: { vrm: normalized },
+      body: {
+        vrm: normalized,
+        ...(options?.vin ? { vin: options.vin } : {}),
+        ...(options?.make ? { make: options.make } : {}),
+        ...(options?.yearOfManufacture ? { yearOfManufacture: options.yearOfManufacture } : {}),
+      },
     },
   );
 

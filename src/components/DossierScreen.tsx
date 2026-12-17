@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FC } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState, type FC } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -47,15 +47,18 @@ import type {
 import { formatUkVrm, splitSnippetByVrm } from '../lib/vrm';
 import { buildDossierJson, buildDossierMarkdown } from '../lib/storage';
 import { exportTextDocument } from '../lib/mediaInput';
-import { exportBrandedPdfReport } from '../lib/pdfReport';
 import { computeVehicleInsights } from '../lib/vehicleInsights';
+import { computeUnifiedVerdict } from '../lib/vehicleVerdict';
 import { UkPlateBadge } from './UkPlateBadge';
 import { MileageChart } from './MileageChart';
 import { BuyingGuideSection } from './BuyingGuideSection';
 import { ProvenanceCard } from './ProvenanceCard';
 import { ValuationOfferCard } from './ValuationOfferCard';
 import { buildVehicleTimelineEvents, VehicleTimeline } from './VehicleTimeline';
-import { ViewingCopilotCard } from './ViewingCopilotCard';
+
+const LazyViewingCopilotCard = lazy(() =>
+  import('./ViewingCopilotCard').then((m) => ({ default: m.ViewingCopilotCard })),
+);
 
 interface DossierScreenProps {
   item: ScanBatchItem | null;
@@ -63,7 +66,10 @@ interface DossierScreenProps {
   apiMode: ApiMode;
   canAccessBuyerPass: boolean;
   canAccessTradePro: boolean;
+  isVehicleUnlocked: boolean;
   onOpenPaywall: () => void;
+  onRunPaidCheck: (itemId: string) => void;
+  onRevalueMileage: (itemId: string, actualMileage: number) => void;
   isWatchlisted: boolean;
   onToggleWatchlist: (item: ScanBatchItem) => void;
   onSelectTab: (tab: DossierTab) => void;
@@ -344,7 +350,10 @@ export const DossierScreen: FC<DossierScreenProps> = ({
   apiMode,
   canAccessBuyerPass,
   canAccessTradePro,
+  isVehicleUnlocked,
   onOpenPaywall,
+  onRunPaidCheck,
+  onRevalueMileage,
   isWatchlisted,
   onToggleWatchlist,
   onSelectTab,
@@ -485,8 +494,10 @@ export const DossierScreen: FC<DossierScreenProps> = ({
   const dvla = item.vehicleData?.dvla ?? null;
   const dvsa = item.vehicleData?.dvsa ?? null;
   const redFlags = item.vehicleData?.redFlags ?? [];
-  const criticalCount = redFlags.filter((f) => f.severity === 'critical').length;
-  const warningCount = redFlags.filter((f) => f.severity === 'warning').length;
+  const verdict = computeUnifiedVerdict(item);
+  const plateTransferCount = item.provenanceData?.provenance?.plateTransfersCount ?? 0;
+  const latestPlateTransferDate =
+    item.provenanceData?.provenance?.plateTransfers[0]?.transferDate ?? null;
   const motTests = dvsa?.motTests ?? [];
   const top3Checks =
     (item.osintData?.top_3_checks?.length ? item.osintData.top_3_checks : item.quickTop3Checks) ??
@@ -572,6 +583,33 @@ export const DossierScreen: FC<DossierScreenProps> = ({
 
   return (
     <div className="mx-auto max-w-3xl space-y-4 px-4 py-5">
+      {/* Demo Data Watermark Banner (#27) */}
+      {apiMode === 'mock' && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-2 rounded-2xl border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-xs font-bold text-indigo-900"
+        >
+          <span>SAMPLE DEMO DATA — Preview fixture only (not a live vehicle record)</span>
+          <span className="rounded-full bg-indigo-600 px-2 py-0.5 text-[10px] text-white">DEMO</span>
+        </div>
+      )}
+
+      {/* Cherished Plate Transfer Identity Warning (#9) */}
+      {plateTransferCount > 0 && !item.provenanceData?.sandboxMode && (
+        <div
+          role="status"
+          className="flex items-start gap-2.5 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+          <div>
+            <strong>Registration Plate Transfer Recorded ({plateTransferCount}):</strong> Historical
+            web adverts, photos, or sightings dated before{' '}
+            <span className="font-mono font-bold">{latestPlateTransferDate ?? 'the transfer date'}</span>{' '}
+            may belong to a different vehicle that previously wore {item.candidate.formatted}.
+          </div>
+        </div>
+      )}
+
       {/* Executive Report Header Card */}
       <section className="cv-card overflow-hidden rounded-3xl">
         <div className="p-5">
@@ -598,9 +636,13 @@ export const DossierScreen: FC<DossierScreenProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  canAccessBuyerPass ? void exportBrandedPdfReport(item) : onOpenPaywall()
-                }
+                onClick={() => {
+                  if (!canAccessBuyerPass) {
+                    onOpenPaywall();
+                    return;
+                  }
+                  void import('../lib/pdfReport').then((m) => m.exportBrandedPdfReport(item));
+                }}
                 title={
                   canAccessBuyerPass
                     ? 'Download Branded Multi-Page PDF Report'
@@ -743,39 +785,28 @@ export const DossierScreen: FC<DossierScreenProps> = ({
           </div>
         </div>
 
-        {/* Verdict Footer Strip */}
-        {(item.stages.vehicle !== 'running' || item.salvageData?.salvageFound) && (
+        {/* Unified Verdict Footer Strip (#11, #14) */}
+        {(item.stages.vehicle !== 'running' || verdict.level === 'critical') && (
           <div
-            className={`flex items-center justify-between gap-3 border-t px-5 py-3 text-xs font-semibold ${
-              criticalCount > 0 || item.salvageData?.salvageFound
-                ? 'border-rose-100 bg-rose-50 text-rose-800'
-                : warningCount > 0
-                  ? 'border-amber-100 bg-amber-50 text-amber-900'
-                  : 'border-emerald-100 bg-emerald-50 text-emerald-800'
+            className={`flex flex-col gap-0.5 border-t px-5 py-3 text-xs ${
+              verdict.level === 'critical'
+                ? 'border-rose-100 bg-rose-50 text-rose-900'
+                : verdict.level === 'warning' || verdict.level === 'incomplete'
+                  ? 'border-amber-100 bg-amber-50 text-amber-950'
+                  : 'border-emerald-100 bg-emerald-50 text-emerald-900'
             }`}
           >
-            <div className="flex items-center gap-2">
-              {criticalCount > 0 || item.salvageData?.salvageFound ? (
-                <ShieldAlert className="h-4 w-4 text-rose-600" />
-              ) : warningCount > 0 ? (
-                <AlertTriangle className="h-4 w-4 text-amber-600" />
+            <div className="flex items-center gap-2 font-bold">
+              {verdict.level === 'critical' ? (
+                <ShieldAlert className="h-4 w-4 shrink-0 text-rose-600" />
+              ) : verdict.level === 'warning' || verdict.level === 'incomplete' ? (
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
               ) : (
-                <ShieldCheck className="h-4 w-4 text-emerald-600" />
+                <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600" />
               )}
-              <span>
-                {item.salvageData?.salvageFound
-                  ? `Salvage auction history found (${salvageRecords.length} lot${salvageRecords.length === 1 ? '' : 's'})${
-                      criticalCount > 0
-                        ? ` · ${criticalCount} critical risk${criticalCount === 1 ? '' : 's'}`
-                        : ''
-                    } — inspect carefully`
-                  : criticalCount > 0
-                    ? `${criticalCount} critical risk${criticalCount === 1 ? '' : 's'} detected — inspect carefully`
-                    : warningCount > 0
-                      ? `${warningCount} advisory notice${warningCount === 1 ? '' : 's'} found`
-                      : 'No automated red flags detected'}
-              </span>
+              <span>{verdict.headline}</span>
             </div>
+            <p className="pl-6 text-[11px] opacity-80">{verdict.subDetail}</p>
           </div>
         )}
       </section>
@@ -899,7 +930,9 @@ export const DossierScreen: FC<DossierScreenProps> = ({
           <ProvenanceCard
             item={item}
             canAccessPaid={canAccessBuyerPass}
+            isVehicleUnlocked={isVehicleUnlocked}
             onUnlock={onOpenPaywall}
+            onRunPaidCheck={onRunPaidCheck}
             onRetryProvenance={onRetryProvenance}
           />
 
@@ -909,6 +942,7 @@ export const DossierScreen: FC<DossierScreenProps> = ({
             canAccessPaid={canAccessBuyerPass}
             onUnlock={onOpenPaywall}
             onRetryProvenance={onRetryProvenance}
+            onRevalueMileage={onRevalueMileage}
           />
 
           {/* Compact Chronological Life Story Preview */}
@@ -1501,6 +1535,25 @@ export const DossierScreen: FC<DossierScreenProps> = ({
               ))}
             </dl>
           </div>
+
+          {/* Customer-Facing Data Sources & Transparency Limitations (#7, #13, #29) */}
+          <div className="rounded-2xl border border-slate-200/80 bg-slate-50/90 p-4 text-[11px] leading-relaxed text-slate-500 space-y-1.5">
+            <div className="font-bold text-slate-700">
+              Data Sources, Verification Tiers &amp; Limitations
+            </div>
+            <p>
+              <strong>Official Gov &amp; Commercial Bureaux:</strong> DVLA VES, DVSA MOT History,
+              Experian AutoCheck (Finance, Stolen PNC, MIAFTR Write-Off), Auto Trader Valuation, and
+              SalvageGuide reflect records held at the timestamp shown. Unrecorded private repairs,
+              off-register finance, or newly reported thefts may not appear immediately.
+            </p>
+            <p>
+              <strong>Web OSINT &amp; AI Guidance:</strong> Historical adverts, photos, buying
+              priorities, and UK repair cost estimates are AI-assisted guidance—not an independent
+              mechanical inspection or financial guarantee. Always verify VIN, V5C, and physical
+              condition before purchasing.
+            </p>
+          </div>
         </div>
       )}
 
@@ -1510,7 +1563,16 @@ export const DossierScreen: FC<DossierScreenProps> = ({
       {/* TAB 3: On-Site Viewing Co-Pilot */}
       {activeTab === 'copilot' &&
         (canAccessBuyerPass ? (
-          <ViewingCopilotCard item={item} apiMode={apiMode} />
+          <Suspense
+            fallback={
+              <div className="cv-card flex items-center justify-center gap-2 rounded-2xl p-8 text-xs font-semibold text-blue-600">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>Loading Viewing Co-Pilot…</span>
+              </div>
+            }
+          >
+            <LazyViewingCopilotCard item={item} apiMode={apiMode} />
+          </Suspense>
         ) : (
           <section className="cv-card rounded-2xl p-5 space-y-4">
             <div className="flex items-center gap-2.5">

@@ -9,12 +9,16 @@ export interface TradeWatchlistItem {
   savedAt: string;
 }
 
-const WATCHLIST_KEY = 'plateintel.trade_watchlist.v1';
+const WATCHLIST_PREFIX = 'carai.trade_watchlist.v2.';
 
-export function loadTradeWatchlist(): TradeWatchlistItem[] {
+function watchlistKey(userId?: string | null): string {
+  return `${WATCHLIST_PREFIX}${userId || 'anon'}`;
+}
+
+export function loadTradeWatchlist(userId?: string | null): TradeWatchlistItem[] {
   if (typeof window === 'undefined') return [];
   try {
-    const raw = window.localStorage.getItem(WATCHLIST_KEY);
+    const raw = window.localStorage.getItem(watchlistKey(userId));
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     return Array.isArray(parsed) ? (parsed as TradeWatchlistItem[]) : [];
@@ -23,10 +27,10 @@ export function loadTradeWatchlist(): TradeWatchlistItem[] {
   }
 }
 
-export function saveTradeWatchlist(items: TradeWatchlistItem[]): void {
+export function saveTradeWatchlist(items: TradeWatchlistItem[], userId?: string | null): void {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(WATCHLIST_KEY, JSON.stringify(items.slice(0, 150)));
+    window.localStorage.setItem(watchlistKey(userId), JSON.stringify(items.slice(0, 150)));
   } catch {
     // Ignore quota errors
   }
@@ -35,11 +39,12 @@ export function saveTradeWatchlist(items: TradeWatchlistItem[]): void {
 export function toggleWatchlistVehicle(
   existing: TradeWatchlistItem[],
   item: ScanBatchItem,
+  userId?: string | null,
 ): TradeWatchlistItem[] {
   const exists = existing.some((w) => w.normalisedVrm === item.candidate.normalised);
   if (exists) {
     const next = existing.filter((w) => w.normalisedVrm !== item.candidate.normalised);
-    saveTradeWatchlist(next);
+    saveTradeWatchlist(next, userId);
     return next;
   }
 
@@ -59,7 +64,7 @@ export function toggleWatchlistVehicle(
   };
 
   const next = [entry, ...existing];
-  saveTradeWatchlist(next);
+  saveTradeWatchlist(next, userId);
   return next;
 }
 
@@ -67,10 +72,11 @@ export function updateWatchlistTarget(
   existing: TradeWatchlistItem[],
   normalisedVrm: string,
   patch: Partial<Pick<TradeWatchlistItem, 'targetBidGbp' | 'note'>>,
+  userId?: string | null,
 ): TradeWatchlistItem[] {
   const next = existing.map((w) =>
     w.normalisedVrm === normalisedVrm ? { ...w, ...patch } : w,
   );
-  saveTradeWatchlist(next);
+  saveTradeWatchlist(next, userId);
   return next;
 }

@@ -418,6 +418,7 @@ export interface VehicleValuationData {
   provider: 'Auto Trader' | 'Brego';
   vehicleDesc: string | null;
   mileageUsed: number;
+  mileageAssumed?: boolean;
   retailValuation: number | null;
   privateValuation: number | null;
   partExchangeValuation: number | null;
@@ -462,6 +463,8 @@ export interface ScanBatchItem {
 
 export interface ScanHistoryEntry {
   id: string;
+  cloudReportId?: string;
+  isPaid?: boolean;
   vrm: string;
   normalisedVrm: string;
   scannedAt: string;

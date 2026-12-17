@@ -166,7 +166,13 @@ function buildMockProvenance(vrm: string, currentMileage?: number): VehicleProve
 export async function fetchVehicleProvenance(
   vrm: string,
   currentMileage?: number,
-  options?: { mode?: ApiMode },
+  options?: {
+    mode?: ApiMode;
+    vin?: string;
+    make?: string;
+    yearOfManufacture?: number;
+    forceLive?: boolean;
+  },
 ): Promise<VehicleProvenanceResponse> {
   const cleanVrm = normaliseVrm(vrm);
   if (!cleanVrm) {
@@ -193,6 +199,10 @@ export async function fetchVehicleProvenance(
         ...(typeof currentMileage === 'number' && currentMileage > 0
           ? { currentMileage: Math.round(currentMileage) }
           : {}),
+        ...(options?.vin ? { vin: options.vin } : {}),
+        ...(options?.make ? { make: options.make } : {}),
+        ...(options?.yearOfManufacture ? { yearOfManufacture: options.yearOfManufacture } : {}),
+        ...(options?.forceLive ? { forceLive: true } : {}),
       },
     },
   );

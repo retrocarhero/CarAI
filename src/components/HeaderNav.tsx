@@ -12,6 +12,7 @@ interface HeaderNavProps {
   isLiveConfigured: boolean;
   onToggleApiMode: () => void;
   planTier: PlanTier;
+  buyerPassCredits?: number;
   onOpenPaywall: () => void;
 }
 
@@ -29,10 +30,12 @@ export const HeaderNav: FC<HeaderNavProps> = ({
   isLiveConfigured,
   onToggleApiMode,
   planTier,
+  buyerPassCredits = 0,
   onOpenPaywall,
 }) => {
   const { user, signOut } = useAuth();
   const userInitial = (user?.email?.trim()[0] ?? 'U').toUpperCase();
+  const showModeToggle = import.meta.env.DEV || apiMode === 'mock';
 
   return (
     <header className="sticky top-0 z-40 border-b border-slate-200/80 bg-white/95 backdrop-blur-md">
@@ -74,32 +77,34 @@ export const HeaderNav: FC<HeaderNavProps> = ({
               {planTier === 'trade_pro'
                 ? 'Trade Pro'
                 : planTier === 'buyer_pass'
-                  ? 'Buyer Pass'
+                  ? `Buyer Pass (${buyerPassCredits})`
                   : 'Upgrade'}
             </span>
           </button>
 
-          <button
-            type="button"
-            onClick={onToggleApiMode}
-            title={
-              isLiveConfigured
-                ? 'Switch between Live API and Demo data'
-                : 'Add VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY to .env.local to connect Live API'
-            }
-            className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-semibold transition-colors ${
-              apiMode === 'live'
-                ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-                : 'border-slate-200 bg-slate-100 text-slate-600 hover:bg-slate-200/70'
-            }`}
-          >
-            {apiMode === 'live' ? (
-              <Cloud className="h-3.5 w-3.5 text-emerald-600" />
-            ) : (
-              <CloudOff className="h-3.5 w-3.5 text-slate-500" />
-            )}
-            <span>{apiMode === 'live' ? 'Live' : 'Demo'}</span>
-          </button>
+          {showModeToggle && (
+            <button
+              type="button"
+              onClick={onToggleApiMode}
+              title={
+                isLiveConfigured
+                  ? 'Switch between Live API and Demo data (Dev only)'
+                  : 'Add VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY to .env.local to connect Live API'
+              }
+              className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-semibold transition-colors ${
+                apiMode === 'live'
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                  : 'border-slate-200 bg-slate-100 text-slate-600 hover:bg-slate-200/70'
+              }`}
+            >
+              {apiMode === 'live' ? (
+                <Cloud className="h-3.5 w-3.5 text-emerald-600" />
+              ) : (
+                <CloudOff className="h-3.5 w-3.5 text-slate-500" />
+              )}
+              <span>{apiMode === 'live' ? 'Live' : 'Demo'}</span>
+            </button>
+          )}
 
           {user && (
             <button
