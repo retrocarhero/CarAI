@@ -108,17 +108,17 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
         '@context': 'https://schema.org',
         '@type': 'Organization',
         name: 'Car AI',
-        url: typeof window !== 'undefined' ? window.location.origin : 'https://carai.co.uk',
+        url: typeof window !== 'undefined' ? window.location.origin : 'https://carintelligence.co.uk',
       },
       {
         '@context': 'https://schema.org',
         '@type': 'WebSite',
         name: 'Car AI',
-        url: typeof window !== 'undefined' ? window.location.origin : 'https://carai.co.uk',
+        url: typeof window !== 'undefined' ? window.location.origin : 'https://carintelligence.co.uk',
         potentialAction: {
           '@type': 'SearchAction',
           target: `${
-            typeof window !== 'undefined' ? window.location.origin : 'https://carai.co.uk'
+            typeof window !== 'undefined' ? window.location.origin : 'https://carintelligence.co.uk'
           }/check/{search_term_string}`,
           'query-input': 'required name=search_term_string',
         },

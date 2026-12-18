@@ -4,8 +4,14 @@ Allow: /check
 Allow: /sample-report
 Allow: /pricing
 Allow: /guides
+Allow: /trade
 Allow: /privacy
 Allow: /terms
 Disallow: /account
 Disallow: /check/
 Disallow: /app
+Disallow: /trade/register
+Disallow: /trade/dashboard
+Disallow: /admin/
+
+Sitemap: https://carintelligence.co.uk/sitemap.xml

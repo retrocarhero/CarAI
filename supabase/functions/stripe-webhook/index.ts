@@ -63,8 +63,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return errorResponse('Method not allowed.', 405);
   }
 
-  const webhookSecret = Deno.env.get('STRIPE_WEBHOOK_SECRET')?.trim();
-  if (!webhookSecret) {
+  const primarySecret = Deno.env.get('STRIPE_WEBHOOK_SECRET')?.trim() ?? '';
+  const tradeSecret = Deno.env.get('STRIPE_TRADE_WEBHOOK_SECRET')?.trim() ?? '';
+  if (!primarySecret && !tradeSecret) {
     return errorResponse('STRIPE_WEBHOOK_SECRET is not configured.', 500);
   }
 
@@ -75,8 +76,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   const sigHeader = req.headers.get('stripe-signature') ?? '';
   const rawBody = await req.text();
-  const valid = await verifyStripeSignature(rawBody, sigHeader, webhookSecret);
-  if (!valid) {
+  const validPrimary = primarySecret ? await verifyStripeSignature(rawBody, sigHeader, primarySecret) : false;
+  const validTrade = !validPrimary && tradeSecret ? await verifyStripeSignature(rawBody, sigHeader, tradeSecret) : false;
+  if (!validPrimary && !validTrade) {
     return errorResponse('Invalid Stripe webhook signature.', 400);
   }
 
@@ -93,6 +95,174 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   const obj = event.data?.object ?? {};
   const metadata = (obj.metadata as Record<string, unknown> | undefined) ?? {};
+  const subDetails = (obj.subscription_details as { metadata?: Record<string, unknown> } | undefined)?.metadata ?? {};
+  const tradeMeta = metadata.context === 'trade' ? metadata : subDetails.context === 'trade' ? subDetails : null;
+
+  // =========================================================================
+  // B2B Trade Webhook Handler (strictly isolated from consumer Stripe flow)
+  // =========================================================================
+  if (tradeMeta) {
+    const dbHeaders = {
+      apikey: cfg.serviceKey,
+      Authorization: `Bearer ${cfg.serviceKey}`,
+      'Content-Type': 'application/json',
+    };
+    const orgId = typeof tradeMeta.organisation_id === 'string' ? tradeMeta.organisation_id : null;
+    const pkgId = typeof tradeMeta.package_id === 'string' ? tradeMeta.package_id : null;
+    const tradeCustomerId = typeof obj.customer === 'string' ? obj.customer : null;
+    const tradeSubId =
+      typeof obj.subscription === 'string'
+        ? obj.subscription
+        : event.type.startsWith('customer.subscription.') && typeof obj.id === 'string'
+          ? obj.id
+          : null;
+
+    if (event.type === 'checkout.session.completed' && orgId) {
+      const paymentStatus = typeof obj.payment_status === 'string' ? obj.payment_status : 'paid';
+      if (paymentStatus !== 'paid' && paymentStatus !== 'no_payment_required') {
+        return jsonResponse({ received: true, skipped: 'unpaid_trade_session' });
+      }
+      const credits = Number.parseInt(String(tradeMeta.credits ?? '0'), 10) || 0;
+      const expiryDays = Number.parseInt(String(tradeMeta.expiry_days ?? '180'), 10) || 180;
+      const priceExVat = Number.parseInt(String(tradeMeta.price_ex_vat_pence ?? '0'), 10) || 0;
+      const unitEstCost = Number.parseInt(String(tradeMeta.unit_estimated_cost_pence ?? '295'), 10) || 295;
+      const isSub = obj.mode === 'subscription' || tradeMeta.package_type === 'subscription';
+
+      // For PAYG one-off bundles grant immediately on checkout completion;
+      // for subscriptions, invoice.paid handles each cycle (granting initial cycle if credits > 0 and not yet granted).
+      if (credits > 0 && !isSub) {
+        const grantRes = await fetch(`${cfg.supabaseUrl}/rest/v1/rpc/grant_dealer_credits`, {
+          method: 'POST',
+          headers: dbHeaders,
+          body: JSON.stringify({
+            p_organisation_id: orgId,
+            p_source_type: 'payg_purchase',
+            p_package_id: pkgId,
+            p_billing_event_id: event.id,
+            p_credits: credits,
+            p_unit_revenue_ex_vat_pence: Math.round(priceExVat / Math.max(1, credits)),
+            p_unit_estimated_cost_pence: unitEstCost,
+            p_expiry_days: expiryDays,
+            p_actor_user_id: typeof tradeMeta.actor_user_id === 'string' ? tradeMeta.actor_user_id : null,
+            p_note: `Stripe PAYG purchase (${pkgId ?? 'bundle'})`,
+          }),
+        });
+        if (!grantRes.ok) {
+          return errorResponse('Failed to grant trade credits; retry requested.', 500);
+        }
+
+        const amountTotal = typeof obj.amount_total === 'number' ? Math.round(obj.amount_total) : priceExVat;
+        await fetch(`${cfg.supabaseUrl}/rest/v1/dealer_invoices?on_conflict=billing_event_id`, {
+          method: 'POST',
+          headers: { ...dbHeaders, Prefer: 'resolution=ignore-duplicates,return=minimal' },
+          body: JSON.stringify({
+            organisation_id: orgId,
+            billing_event_id: event.id,
+            stripe_invoice_id: typeof obj.invoice === 'string' ? obj.invoice : null,
+            stripe_payment_intent_id: typeof obj.payment_intent === 'string' ? obj.payment_intent : null,
+            package_id: pkgId,
+            description: `${pkgId ?? 'Trade bundle'} (${credits} reports)`,
+            amount_ex_vat_pence: priceExVat || amountTotal,
+            vat_pence: Math.max(0, amountTotal - (priceExVat || amountTotal)),
+            amount_total_pence: amountTotal,
+            currency: typeof obj.currency === 'string' ? obj.currency.toLowerCase() : 'gbp',
+            credits_granted: credits,
+            status: 'paid',
+          }),
+        });
+      }
+
+      await fetch(`${cfg.supabaseUrl}/rest/v1/dealer_organisations?id=eq.${encodeURIComponent(orgId)}`, {
+        method: 'PATCH',
+        headers: { ...dbHeaders, Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          ...(tradeCustomerId ? { stripe_customer_id: tradeCustomerId } : {}),
+          ...(tradeSubId ? { stripe_subscription_id: tradeSubId, stripe_subscription_status: 'active' } : {}),
+          ...(pkgId && isSub ? { active_package_id: pkgId } : {}),
+          updated_at: new Date().toISOString(),
+        }),
+      });
+
+      return jsonResponse({ received: true, context: 'trade', eventType: event.type });
+    }
+
+    if (event.type === 'invoice.paid' && orgId) {
+      const credits = Number.parseInt(String(tradeMeta.credits ?? '0'), 10) || 0;
+      const expiryDays = Number.parseInt(String(tradeMeta.expiry_days ?? '30'), 10) || 30;
+      const priceExVat = Number.parseInt(String(tradeMeta.price_ex_vat_pence ?? '0'), 10) || 0;
+      const unitEstCost = Number.parseInt(String(tradeMeta.unit_estimated_cost_pence ?? '295'), 10) || 295;
+      const amountPaid = typeof obj.amount_paid === 'number' ? Math.round(obj.amount_paid) : priceExVat;
+      const subtotal = typeof obj.subtotal_excluding_tax === 'number' ? Math.round(obj.subtotal_excluding_tax) : priceExVat || amountPaid;
+      const tax = typeof obj.tax === 'number' ? Math.round(obj.tax) : Math.max(0, amountPaid - subtotal);
+
+      if (credits > 0 && obj.billing_reason !== 'manual') {
+        const grantRes = await fetch(`${cfg.supabaseUrl}/rest/v1/rpc/grant_dealer_credits`, {
+          method: 'POST',
+          headers: dbHeaders,
+          body: JSON.stringify({
+            p_organisation_id: orgId,
+            p_source_type: 'subscription_renewal',
+            p_package_id: pkgId,
+            p_billing_event_id: event.id,
+            p_credits: credits,
+            p_unit_revenue_ex_vat_pence: Math.round(subtotal / Math.max(1, credits)),
+            p_unit_estimated_cost_pence: unitEstCost,
+            p_expiry_days: expiryDays,
+            p_note: `Stripe subscription renewal (${pkgId ?? 'monthly'})`,
+          }),
+        });
+        if (!grantRes.ok) {
+          return errorResponse('Failed to grant trade subscription credits; retry requested.', 500);
+        }
+      }
+
+      await fetch(`${cfg.supabaseUrl}/rest/v1/dealer_invoices?on_conflict=billing_event_id`, {
+        method: 'POST',
+        headers: { ...dbHeaders, Prefer: 'resolution=ignore-duplicates,return=minimal' },
+        body: JSON.stringify({
+          organisation_id: orgId,
+          billing_event_id: event.id,
+          stripe_invoice_id: typeof obj.id === 'string' ? obj.id : null,
+          stripe_payment_intent_id: typeof obj.payment_intent === 'string' ? obj.payment_intent : null,
+          hosted_invoice_url: typeof obj.hosted_invoice_url === 'string' ? obj.hosted_invoice_url : null,
+          invoice_pdf_url: typeof obj.invoice_pdf === 'string' ? obj.invoice_pdf : null,
+          package_id: pkgId,
+          description: `Trade subscription invoice (${pkgId ?? 'monthly'})`,
+          amount_ex_vat_pence: subtotal,
+          vat_pence: tax,
+          amount_total_pence: amountPaid,
+          currency: typeof obj.currency === 'string' ? obj.currency.toLowerCase() : 'gbp',
+          credits_granted: credits,
+          status: 'paid',
+        }),
+      });
+
+      return jsonResponse({ received: true, context: 'trade', eventType: 'invoice.paid' });
+    }
+
+    if (
+      (event.type === 'customer.subscription.updated' || event.type === 'customer.subscription.deleted') &&
+      orgId
+    ) {
+      const subStatus = event.type === 'customer.subscription.deleted' ? 'canceled' : String(obj.status ?? 'inactive');
+      const periodEnd =
+        typeof obj.current_period_end === 'number' && Number.isFinite(obj.current_period_end)
+          ? new Date(obj.current_period_end * 1000).toISOString()
+          : null;
+      await fetch(`${cfg.supabaseUrl}/rest/v1/dealer_organisations?id=eq.${encodeURIComponent(orgId)}`, {
+        method: 'PATCH',
+        headers: { ...dbHeaders, Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          stripe_subscription_status: subStatus,
+          current_period_end: periodEnd,
+          updated_at: new Date().toISOString(),
+        }),
+      });
+      return jsonResponse({ received: true, context: 'trade', subStatus });
+    }
+
+    return jsonResponse({ received: true, context: 'trade', ignored: event.type });
+  }
   const userId =
     (typeof metadata.user_id === 'string' && metadata.user_id) ||
     (typeof obj.client_reference_id === 'string' && obj.client_reference_id) ||

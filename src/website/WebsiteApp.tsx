@@ -27,6 +27,18 @@ const LazyGuidesPage = lazy(() =>
 const LazyLegalPage = lazy(() =>
   import('./pages/LegalPage').then((m) => ({ default: m.LegalPage })),
 );
+const LazyTradeLandingPage = lazy(() =>
+  import('./pages/TradeLandingPage').then((m) => ({ default: m.TradeLandingPage })),
+);
+const LazyTradeRegisterPage = lazy(() =>
+  import('./pages/TradeRegisterPage').then((m) => ({ default: m.TradeRegisterPage })),
+);
+const LazyTradeDashboardPage = lazy(() =>
+  import('./pages/TradeDashboardPage').then((m) => ({ default: m.TradeDashboardPage })),
+);
+const LazyTradeAdminPage = lazy(() =>
+  import('./pages/TradeAdminPage').then((m) => ({ default: m.TradeAdminPage })),
+);
 
 const RouteFallback: FC = () => (
   <div className="flex min-h-screen items-center justify-center gap-2 bg-[#F7F9FC] text-sm text-slate-600">
@@ -112,6 +124,38 @@ export const WebsiteApp: FC = () => {
     return (
       <Suspense fallback={<RouteFallback />}>
         <LazyGuidesPage slug={guideMatch?.[1]} affiliate={affiliate} />
+      </Suspense>
+    );
+  }
+
+  if (pathname === '/trade') {
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <LazyTradeLandingPage affiliate={affiliate} />
+      </Suspense>
+    );
+  }
+
+  if (pathname === '/trade/register') {
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <LazyTradeRegisterPage affiliate={affiliate} />
+      </Suspense>
+    );
+  }
+
+  if (pathname === '/trade/dashboard' || pathname.startsWith('/trade/dashboard/')) {
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <LazyTradeDashboardPage affiliate={affiliate} />
+      </Suspense>
+    );
+  }
+
+  if (pathname === '/admin/trade' || pathname.startsWith('/admin/trade/')) {
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <LazyTradeAdminPage />
       </Suspense>
     );
   }

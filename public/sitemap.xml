@@ -1,52 +1,57 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url>
-    <loc>https://carai.co.uk/</loc>
+    <loc>https://carintelligence.co.uk/</loc>
     <changefreq>weekly</changefreq>
     <priority>1.0</priority>
   </url>
   <url>
-    <loc>https://carai.co.uk/check</loc>
+    <loc>https://carintelligence.co.uk/check</loc>
     <changefreq>weekly</changefreq>
     <priority>0.9</priority>
   </url>
   <url>
-    <loc>https://carai.co.uk/sample-report</loc>
+    <loc>https://carintelligence.co.uk/sample-report</loc>
     <changefreq>monthly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://carai.co.uk/pricing</loc>
+    <loc>https://carintelligence.co.uk/pricing</loc>
     <changefreq>weekly</changefreq>
     <priority>0.9</priority>
   </url>
   <url>
-    <loc>https://carai.co.uk/guides</loc>
+    <loc>https://carintelligence.co.uk/guides</loc>
     <changefreq>weekly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://carai.co.uk/guides/how-to-read-uk-mot-history</loc>
+    <loc>https://carintelligence.co.uk/guides/how-to-read-uk-mot-history</loc>
     <changefreq>monthly</changefreq>
     <priority>0.7</priority>
   </url>
   <url>
-    <loc>https://carai.co.uk/guides/outstanding-finance-and-write-off-categories</loc>
+    <loc>https://carintelligence.co.uk/guides/outstanding-finance-and-write-off-categories</loc>
     <changefreq>monthly</changefreq>
     <priority>0.7</priority>
   </url>
   <url>
-    <loc>https://carai.co.uk/guides/used-car-viewing-checklist-uk</loc>
+    <loc>https://carintelligence.co.uk/guides/used-car-viewing-checklist-uk</loc>
     <changefreq>monthly</changefreq>
     <priority>0.7</priority>
   </url>
   <url>
-    <loc>https://carai.co.uk/privacy</loc>
+    <loc>https://carintelligence.co.uk/trade</loc>
+    <changefreq>weekly</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc>https://carintelligence.co.uk/privacy</loc>
     <changefreq>yearly</changefreq>
     <priority>0.3</priority>
   </url>
   <url>
-    <loc>https://carai.co.uk/terms</loc>
+    <loc>https://carintelligence.co.uk/terms</loc>
     <changefreq>yearly</changefreq>
     <priority>0.3</priority>
   </url>

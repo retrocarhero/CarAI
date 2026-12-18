@@ -17,6 +17,7 @@ const NAV_LINKS = [
   { to: '/sample-report', label: 'Sample report' },
   { to: '/pricing', label: 'Pricing' },
   { to: '/guides', label: 'Buying guides' },
+  { to: '/trade', label: 'For Dealers' },
 ];
 
 export const SiteLayout: FC<SiteLayoutProps> = ({
@@ -67,7 +68,9 @@ export const SiteLayout: FC<SiteLayoutProps> = ({
                   ? location.pathname.startsWith('/check')
                   : item.to === '/guides'
                     ? location.pathname.startsWith('/guides')
-                    : location.pathname === item.to;
+                    : item.to === '/trade'
+                      ? location.pathname === '/trade' || location.pathname.startsWith('/trade/')
+                      : location.pathname === item.to;
               return (
                 <Link
                   key={item.to}
@@ -179,6 +182,11 @@ export const SiteLayout: FC<SiteLayoutProps> = ({
                 <li>
                   <Link to="/pricing" className="text-slate-400 hover:text-white">
                     Pricing &amp; bundles
+                  </Link>
+                </li>
+                <li>
+                  <Link to="/trade" className="text-slate-400 hover:text-white">
+                    For dealers (Trade)
                   </Link>
                 </li>
                 <li>
