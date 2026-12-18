@@ -1,5 +1,6 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
 import { checkUserRateLimit, logApiUsage, requireAuthenticatedUser } from '../_shared/auth.ts';
+import { resolveUserEntitlement } from '../_shared/entitlements.ts';
 import { generateTop3Checks } from '../_shared/buyingGuide.ts';
 import type { VehicleOsintRequest } from '../_shared/types.ts';
 import { formatUkVrm, isValidUkVrm, normaliseVrm } from '../_shared/vrm.ts';
@@ -35,9 +36,14 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return errorResponse(auth.message, auth.status);
   }
 
-  const withinLimit = await checkUserRateLimit(auth.user.id, 'vehicle-quick-checks', 90);
+  const entitlement = await resolveUserEntitlement(auth.user);
+  const hourlyLimit = entitlement.effectivePaid ? 60 : 15;
+  const withinLimit = await checkUserRateLimit(auth.user.id, 'vehicle-quick-checks', hourlyLimit);
   if (!withinLimit) {
-    return errorResponse('Hourly AI quick checks limit exceeded.', 429);
+    return errorResponse(
+      `Hourly AI quick checks limit (${hourlyLimit}/hr) reached. Please wait or unlock a full report.`,
+      429,
+    );
   }
 
   let body: QuickChecksRequest;

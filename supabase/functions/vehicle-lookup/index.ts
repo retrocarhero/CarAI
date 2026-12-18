@@ -1,6 +1,13 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
-import { checkUserRateLimit, logApiUsage, requireAuthenticatedUser } from '../_shared/auth.ts';
+import {
+  checkPublicRateLimit,
+  checkUserRateLimit,
+  hashClientIp,
+  logApiUsage,
+  requireAuthenticatedUser,
+} from '../_shared/auth.ts';
 import { getDvsaAccessToken } from '../_shared/dvsaAuth.ts';
+import { resolveUserEntitlement } from '../_shared/entitlements.ts';
 import { evaluateRedFlags } from '../_shared/redFlags.ts';
 import type {
   DvlaVehicleRecord,
@@ -276,15 +283,6 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   let body: VehicleLookupRequest;
   const startedAt = Date.now();
-  const auth = await requireAuthenticatedUser(req);
-  if (!auth.ok) {
-    return errorResponse(auth.message, auth.status);
-  }
-
-  const withinLimit = await checkUserRateLimit(auth.user.id, 'vehicle-lookup', 120);
-  if (!withinLimit) {
-    return errorResponse('Hourly DVLA/DVSA lookup rate limit exceeded. Please wait before retrying.', 429);
-  }
 
   try {
     body = (await req.json()) as VehicleLookupRequest;
@@ -292,8 +290,19 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return errorResponse('Invalid JSON request body.', 400);
   }
 
-  // Batch mode: { vrms: string[] }
+  const auth = await requireAuthenticatedUser(req);
+  let publicIpHash: string | null = null;
+
+  // Batch mode: { vrms: string[] } — always requires authentication
   if ('vrms' in body && Array.isArray(body.vrms)) {
+    if (!auth.ok) {
+      return errorResponse(auth.message, auth.status);
+    }
+
+    const withinLimit = await checkUserRateLimit(auth.user.id, 'vehicle-lookup', 120);
+    if (!withinLimit) {
+      return errorResponse('Hourly DVLA/DVSA lookup rate limit exceeded. Please wait before retrying.', 429);
+    }
     const cleaned = Array.from(new Set(body.vrms.map(normaliseVrm).filter(isValidUkVrm))).slice(
       0,
       MAX_BATCH_SIZE,
@@ -332,20 +341,46 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   // Single mode: { vrm: string }
+  // Allows unauthenticated free consumer preview (DVLA VES + DVSA MOT only, £0 upstream cost)
+  // guarded by a strict IP-hashed hourly rate limit.
   if ('vrm' in body && typeof body.vrm === 'string') {
     const clean = normaliseVrm(body.vrm);
     if (!isValidUkVrm(clean)) {
       return errorResponse('Invalid UK vehicle registration mark.', 400);
     }
 
+    if (auth.ok) {
+      const entitlement = await resolveUserEntitlement(auth.user);
+      const userHourlyLimit = entitlement.planTier === 'trade_pro' ? 120 : 60;
+      const withinLimit = await checkUserRateLimit(auth.user.id, 'vehicle-lookup', userHourlyLimit);
+      if (!withinLimit) {
+        return errorResponse('Hourly DVLA/DVSA lookup rate limit exceeded. Please wait before retrying.', 429);
+      }
+    } else {
+      publicIpHash = await hashClientIp(req);
+      const withinPublicLimit = await checkPublicRateLimit(
+        publicIpHash,
+        'vehicle-lookup-public',
+        15,
+      );
+      if (!withinPublicLimit) {
+        return errorResponse(
+          'You have reached the hourly guest lookup limit (15 checks). Sign in for higher limits.',
+          429,
+        );
+      }
+    }
+
     const result = await lookupSingleVehicle(clean);
     await logApiUsage({
-      userId: auth.user.id,
-      functionName: 'vehicle-lookup',
+      userId: auth.ok ? auth.user.id : null,
+      clientIpHash: publicIpHash,
+      functionName: auth.ok ? 'vehicle-lookup' : 'vehicle-lookup-public',
       provider: 'dvla_dvsa',
       vrm: clean,
       statusCode: 200,
       latencyMs: Date.now() - startedAt,
+      estCostPence: 0,
     });
     return jsonResponse(result);
   }

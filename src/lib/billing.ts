@@ -1,6 +1,16 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { supabase } from './supabaseClient';
+import { getStoredAffiliateAttribution } from './affiliate';
+import type { CheckoutPlanId } from './pricingCatalog';
 import type { PlanTier } from '../types/plateIntel';
+
+export interface BillingHistoryItem {
+  eventId: string;
+  provider: string;
+  eventType: string;
+  planTier: string | null;
+  processedAt: string;
+}
 
 export interface UserBillingProfile {
   planTier: PlanTier;
@@ -11,6 +21,7 @@ export interface UserBillingProfile {
   planExpiresAt: string | null;
   unlockedVrms: string[];
   billingProvider: string | null;
+  billingHistory?: BillingHistoryItem[];
 }
 
 interface PlayBillingPluginInterface {
@@ -57,12 +68,14 @@ export async function fetchUserBillingProfile(userId: string): Promise<UserBilli
         planExpiresAt: string | null;
         unlockedVrms: string[];
       };
+      billingHistory?: BillingHistoryItem[];
     }>('account-entitlement', { method: 'POST', body: {} });
 
     if (!error && data?.success && data.entitlement) {
       return {
         ...data.entitlement,
         billingProvider: null,
+        billingHistory: Array.isArray(data.billingHistory) ? data.billingHistory : [],
       };
     }
   } catch {
@@ -114,7 +127,8 @@ export interface StartUpgradeResult {
  * - On Web: invokes `billing-checkout` -> Stripe Checkout redirect
  */
 export async function startPlanUpgrade(
-  plan: 'buyer_pass' | 'trade_pro',
+  plan: CheckoutPlanId,
+  options?: { returnPath?: string },
 ): Promise<StartUpgradeResult> {
   if (!supabase) {
     throw new Error('Supabase client is not configured.');
@@ -150,6 +164,12 @@ export async function startPlanUpgrade(
     };
   }
 
+  const baseReturn = options?.returnPath
+    ? `${window.location.origin}${options.returnPath}`
+    : `${window.location.origin}/account`;
+  const sep = baseReturn.includes('?') ? '&' : '?';
+  const affiliate = getStoredAffiliateAttribution();
+
   const { data, error } = await supabase.functions.invoke<{
     success?: boolean;
     url?: string;
@@ -157,8 +177,9 @@ export async function startPlanUpgrade(
   }>('billing-checkout', {
     body: {
       plan,
-      successUrl: `${window.location.origin}/?checkout=success&plan=${plan}`,
-      cancelUrl: `${window.location.origin}/?checkout=cancelled`,
+      successUrl: `${baseReturn}${sep}checkout=success&plan=${plan}`,
+      cancelUrl: `${baseReturn}${sep}checkout=cancelled`,
+      ...(affiliate?.code ? { affiliateCode: affiliate.code } : {}),
     },
   });
 

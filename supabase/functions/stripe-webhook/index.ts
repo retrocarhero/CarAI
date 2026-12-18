@@ -143,6 +143,29 @@ Deno.serve(async (req: Request): Promise<Response> => {
     if (typeof obj.current_period_end === 'number' && Number.isFinite(obj.current_period_end)) {
       planExpiresAt = new Date(obj.current_period_end * 1000).toISOString();
     }
+  } else if (event.type === 'charge.refunded') {
+    // Reverse any pending/approved affiliate commission tied to this refunded charge
+    const paymentIntentId = typeof obj.payment_intent === 'string' ? obj.payment_intent : null;
+    const chargeId = typeof obj.id === 'string' ? obj.id : null;
+    if (paymentIntentId || chargeId) {
+      const filter = paymentIntentId
+        ? `stripe_payment_intent_id=eq.${encodeURIComponent(paymentIntentId)}`
+        : `stripe_charge_id=eq.${encodeURIComponent(chargeId!)}`;
+      await fetch(`${cfg.supabaseUrl}/rest/v1/affiliate_conversions?${filter}`, {
+        method: 'PATCH',
+        headers: {
+          apikey: cfg.serviceKey,
+          Authorization: `Bearer ${cfg.serviceKey}`,
+          'Content-Type': 'application/json',
+          Prefer: 'return=minimal',
+        },
+        body: JSON.stringify({
+          status: 'reversed_refund',
+          updated_at: new Date().toISOString(),
+        }),
+      }).catch(() => {});
+    }
+    return jsonResponse({ received: true, refundHandled: true });
   } else {
     return jsonResponse({ received: true, ignored: event.type });
   }
@@ -175,5 +198,77 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   const rpcResult = (await rpcRes.json().catch(() => ({ ok: true }))) as Record<string, unknown>;
+
+  // Record verified affiliate conversion (idempotent via unique billing_event_id)
+  const rawAffiliateCode =
+    typeof metadata.affiliate_code === 'string' ? metadata.affiliate_code.trim().toUpperCase() : '';
+  if (
+    event.type === 'checkout.session.completed' &&
+    !rpcResult.duplicate &&
+    /^[A-Z0-9_-]{2,32}$/.test(rawAffiliateCode) &&
+    planTier
+  ) {
+    try {
+      const affRes = await fetch(
+        `${cfg.supabaseUrl}/rest/v1/affiliates?select=code,commission_rate_bps&code=eq.${encodeURIComponent(
+          rawAffiliateCode,
+        )}&status=eq.active&limit=1`,
+        {
+          headers: {
+            apikey: cfg.serviceKey,
+            Authorization: `Bearer ${cfg.serviceKey}`,
+          },
+        },
+      );
+      if (affRes.ok) {
+        const affRows = (await affRes.json().catch(() => [])) as Array<{
+          code: string;
+          commission_rate_bps: number;
+        }>;
+        const affiliate = affRows[0];
+        if (affiliate) {
+          const amountPence =
+            typeof obj.amount_total === 'number' && Number.isFinite(obj.amount_total)
+              ? Math.max(0, Math.round(obj.amount_total))
+              : 0;
+          const commissionPence = Math.round(
+            (amountPence * affiliate.commission_rate_bps) / 10_000,
+          );
+          const currency = typeof obj.currency === 'string' ? obj.currency.toLowerCase() : 'gbp';
+          const paymentIntentId =
+            typeof obj.payment_intent === 'string' ? obj.payment_intent : null;
+          const bundleId = typeof metadata.bundle_id === 'string' ? metadata.bundle_id : planTier;
+
+          await fetch(
+            `${cfg.supabaseUrl}/rest/v1/affiliate_conversions?on_conflict=billing_event_id`,
+            {
+              method: 'POST',
+              headers: {
+                apikey: cfg.serviceKey,
+                Authorization: `Bearer ${cfg.serviceKey}`,
+                'Content-Type': 'application/json',
+                Prefer: 'resolution=ignore-duplicates,return=minimal',
+              },
+              body: JSON.stringify({
+                billing_event_id: event.id,
+                affiliate_code: affiliate.code,
+                user_id: typeof rpcResult.userId === 'string' ? rpcResult.userId : userId,
+                stripe_payment_intent_id: paymentIntentId,
+                plan_tier: planTier,
+                bundle_id: bundleId,
+                amount_pence: amountPence,
+                commission_pence: commissionPence,
+                currency,
+                status: 'pending',
+              }),
+            },
+          );
+        }
+      }
+    } catch {
+      // Never fail a paid customer's webhook if affiliate tracking encounters a transient error
+    }
+  }
+
   return jsonResponse({ received: true, ...rpcResult });
 });

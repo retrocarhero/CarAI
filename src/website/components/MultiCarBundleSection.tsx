@@ -1,0 +1,203 @@
+import { useState, type FC } from 'react';
+import { ArrowRight, Check, Loader2, ShieldCheck } from 'lucide-react';
+import {
+  CAR_CHECK_BUNDLES,
+  formatGbp,
+  type CheckoutPlanId,
+  type MultiCarBundle,
+} from '../../lib/pricingCatalog';
+import { Link } from '../router';
+import { TradeLeadBanner } from './TradeLeadBanner';
+
+interface MultiCarBundleSectionProps {
+  initialSelected?: MultiCarBundle['id'];
+  onCheckout?: (planId: CheckoutPlanId) => void;
+  busyPlanId?: CheckoutPlanId | null;
+  showHeader?: boolean;
+}
+
+const INCLUDED_IN_EVERY_REPORT = [
+  'Experian finance, stolen & MIAFTR write-off',
+  'SalvageGuide auction history & photos',
+  'Auto Trader retail, private & trade values',
+  'Full AI buying guide & £ repair ranges',
+  'Indexed past adverts & plate OCR matching',
+  'Downloadable multi-page PDF report',
+];
+
+export const MultiCarBundleSection: FC<MultiCarBundleSectionProps> = ({
+  initialSelected = 'bundle_3',
+  onCheckout,
+  busyPlanId = null,
+  showHeader = true,
+}) => {
+  const [selectedId, setSelectedId] = useState<MultiCarBundle['id']>(initialSelected);
+  const selected =
+    CAR_CHECK_BUNDLES.find((b) => b.id === selectedId) ?? CAR_CHECK_BUNDLES[2]!;
+  const isBusy = busyPlanId === selected.id;
+
+  return (
+    <div className="mx-auto max-w-5xl">
+      {showHeader && (
+        <div className="mx-auto max-w-2xl text-center">
+          <span className="inline-flex rounded-full bg-white px-3.5 py-1 text-xs font-extrabold uppercase tracking-wider text-[#0057FF] ring-1 ring-[#0057FF]/15">
+            Multi-car savings
+          </span>
+          <h2 className="mt-3 font-display text-3xl font-extrabold text-slate-950 sm:text-4xl">
+            Comparing a few cars? Save with a bundle.
+          </h2>
+          <p className="mt-2.5 text-sm leading-relaxed text-slate-600 sm:text-base">
+            Buy once, check whenever you&apos;re ready. Unused credits stay on your account, and
+            re-viewing a car you already unlocked is always free.
+          </p>
+        </div>
+      )}
+
+      {/* 3 selectable bundle cards */}
+      <div
+        role="radiogroup"
+        aria-label="Choose how many vehicle reports to buy"
+        className={`${showHeader ? 'mt-10' : ''} grid gap-5 md:grid-cols-3`}
+      >
+        {CAR_CHECK_BUNDLES.map((bundle) => {
+          const isSelected = bundle.id === selectedId;
+          return (
+            <button
+              key={bundle.id}
+              type="button"
+              role="radio"
+              aria-checked={isSelected}
+              onClick={() => setSelectedId(bundle.id)}
+              className={`relative flex cursor-pointer flex-col justify-between rounded-3xl p-6 text-left transition-all ${
+                isSelected
+                  ? 'border-2 border-[#0057FF] bg-white shadow-[0_18px_42px_rgba(0,87,255,0.16)] -translate-y-0.5'
+                  : 'border border-slate-200 bg-white/95 shadow-2xs hover:border-[#0057FF]/45 hover:bg-white hover:shadow-md'
+              }`}
+            >
+              {bundle.badge && (
+                <span
+                  className={`absolute -top-3 left-5 rounded-full px-3 py-1 text-[11px] font-extrabold uppercase tracking-wide shadow-2xs ${
+                    bundle.featured
+                      ? 'bg-[#FFD426] text-slate-950'
+                      : 'bg-[#0B162C] text-white'
+                  }`}
+                >
+                  {bundle.badge}
+                </span>
+              )}
+
+              <div>
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="font-display text-xl font-extrabold text-slate-950">
+                    {bundle.label}
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full border-2 transition-colors ${
+                      isSelected
+                        ? 'border-[#0057FF] bg-[#0057FF] text-white'
+                        : 'border-slate-300 bg-white'
+                    }`}
+                  >
+                    {isSelected && <Check className="h-3.5 w-3.5 stroke-[3]" />}
+                  </span>
+                </div>
+
+                <div className="mt-5 flex items-baseline gap-1.5">
+                  <span className="font-display text-4xl font-extrabold tracking-tight text-slate-950 sm:text-[42px]">
+                    {formatGbp(bundle.unitPricePence)}
+                  </span>
+                  <span className="text-sm font-semibold text-slate-500">/ report</span>
+                </div>
+
+                <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-bold text-slate-800">
+                    {bundle.count === 1
+                      ? 'One-off payment'
+                      : `Total ${formatGbp(bundle.totalPricePence)}`}
+                  </span>
+                  {bundle.compareAtPence && (
+                    <span className="text-slate-400 line-through">
+                      {formatGbp(bundle.compareAtPence)}
+                    </span>
+                  )}
+                  {bundle.savingsPence && (
+                    <span className="font-bold text-[#0057FF]">
+                      Save {formatGbp(bundle.savingsPence)}
+                    </span>
+                  )}
+                </div>
+
+                <p className="mt-4 text-xs leading-relaxed text-slate-600">{bundle.subtitle}</p>
+              </div>
+
+              <div className="mt-5 border-t border-slate-100 pt-3.5 text-xs font-bold text-slate-500">
+                {bundle.count} full UK {bundle.count === 1 ? 'vehicle credit' : 'vehicle credits'}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Included strip + primary action button */}
+      <div className="mt-6 rounded-3xl border border-slate-200 bg-white p-6 shadow-xs sm:p-7">
+        <div className="flex flex-col items-stretch justify-between gap-6 lg:flex-row lg:items-center">
+          <div className="grid flex-1 gap-x-6 gap-y-2.5 sm:grid-cols-2">
+            {INCLUDED_IN_EVERY_REPORT.map((feat) => (
+              <div key={feat} className="flex items-start gap-2 text-xs font-medium text-slate-700 sm:text-sm">
+                <Check className="mt-0.5 h-4 w-4 shrink-0 text-[#0057FF]" />
+                <span>{feat}</span>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex shrink-0 flex-col gap-2 lg:w-72">
+            {onCheckout ? (
+              <button
+                type="button"
+                disabled={busyPlanId !== null}
+                onClick={() => onCheckout(selected.id)}
+                className="inline-flex h-13 w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#0057FF] px-5 text-sm font-extrabold text-white shadow-md shadow-[#0057FF]/25 transition-all hover:bg-[#0046D5] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {isBusy ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Opening checkout…</span>
+                  </>
+                ) : (
+                  <>
+                    <span>
+                      Get {selected.count} {selected.count === 1 ? 'report' : 'reports'} —{' '}
+                      {formatGbp(selected.totalPricePence)}
+                    </span>
+                    <ArrowRight className="h-4 w-4" />
+                  </>
+                )}
+              </button>
+            ) : (
+              <Link
+                to={`/pricing?select=${selected.id}`}
+                className="inline-flex h-13 w-full items-center justify-center gap-2 rounded-xl bg-[#0057FF] px-5 text-sm font-extrabold text-white shadow-md shadow-[#0057FF]/25 transition-all hover:bg-[#0046D5]"
+              >
+                <span>
+                  Get {selected.count} {selected.count === 1 ? 'report' : 'reports'} —{' '}
+                  {formatGbp(selected.totalPricePence)}
+                </span>
+                <ArrowRight className="h-4 w-4" />
+              </Link>
+            )}
+            <p className="flex items-center justify-center gap-1.5 text-[11px] font-medium text-slate-500">
+              <ShieldCheck className="h-3.5 w-3.5 text-[#0057FF]" />
+              <span>Secure Stripe checkout · Promo codes supported</span>
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Trade & dealership lead-capture banner (replaces self-serve Trade Pro on consumer site) */}
+      <div className="mt-4">
+        <TradeLeadBanner id="trade" />
+      </div>
+    </div>
+  );
+};

@@ -1,4 +1,5 @@
 import type { ScanBatchItem } from '../types/plateIntel';
+import { supabase } from './supabaseClient';
 
 export interface TradeWatchlistItem {
   normalisedVrm: string;
@@ -79,4 +80,78 @@ export function updateWatchlistTarget(
   );
   saveTradeWatchlist(next, userId);
   return next;
+}
+
+interface RawWatchlistRow {
+  normalised_vrm: string;
+  formatted_vrm: string;
+  vehicle_title: string;
+  target_bid_gbp: number | null;
+  note: string | null;
+  saved_at: string;
+}
+
+export async function fetchCloudWatchlist(userId: string): Promise<TradeWatchlistItem[]> {
+  if (!supabase || !userId) return loadTradeWatchlist(userId);
+  try {
+    const { data, error } = await supabase
+      .from('user_watchlist')
+      .select('normalised_vrm, formatted_vrm, vehicle_title, target_bid_gbp, note, saved_at')
+      .eq('user_id', userId)
+      .order('saved_at', { ascending: false })
+      .limit(150);
+
+    if (error || !Array.isArray(data)) return loadTradeWatchlist(userId);
+    const mapped: TradeWatchlistItem[] = (data as RawWatchlistRow[]).map((row) => ({
+      normalisedVrm: row.normalised_vrm,
+      formattedVrm: row.formatted_vrm,
+      vehicleTitle: row.vehicle_title,
+      targetBidGbp: row.target_bid_gbp ?? undefined,
+      note: row.note ?? undefined,
+      savedAt: row.saved_at,
+    }));
+    saveTradeWatchlist(mapped, userId);
+    return mapped;
+  } catch {
+    return loadTradeWatchlist(userId);
+  }
+}
+
+export async function upsertCloudWatchlistItem(
+  userId: string,
+  entry: TradeWatchlistItem,
+): Promise<void> {
+  if (!supabase || !userId) return;
+  try {
+    await supabase.from('user_watchlist').upsert(
+      {
+        user_id: userId,
+        normalised_vrm: entry.normalisedVrm,
+        formatted_vrm: entry.formattedVrm,
+        vehicle_title: entry.vehicleTitle,
+        target_bid_gbp: entry.targetBidGbp ?? null,
+        note: entry.note ?? null,
+        saved_at: entry.savedAt,
+      },
+      { onConflict: 'user_id,normalised_vrm' },
+    );
+  } catch {
+    // Non-blocking
+  }
+}
+
+export async function removeCloudWatchlistItem(
+  userId: string,
+  normalisedVrm: string,
+): Promise<void> {
+  if (!supabase || !userId) return;
+  try {
+    await supabase
+      .from('user_watchlist')
+      .delete()
+      .eq('user_id', userId)
+      .eq('normalised_vrm', normalisedVrm);
+  } catch {
+    // Non-blocking
+  }
 }

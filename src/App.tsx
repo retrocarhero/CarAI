@@ -470,7 +470,7 @@ export function App() {
                 stages: {
                   ...row.stages,
                   vehicle: vehicleStage,
-                  osint: 'running',
+                  osint: allowPaidOneAuto ? 'running' : 'idle',
                   provenance: allowPaidOneAuto ? 'running' : 'idle',
                 },
               }
@@ -553,25 +553,28 @@ export function App() {
         }
       })();
 
-      // Stage C: Deep Web & Photo OSINT (always runs even if DVLA/DVSA had partial/full failure)
+      // Stage C: Deep Web & Photo OSINT (runs ONLY for unlocked/paid vehicles or mock mode
+      // so free lookups do not consume Serper or Gemini Vision credits)
       let resolvedOsint: VehicleOsintResponse | null = null;
-      let osintStage: PipelineStageStatus = 'error';
+      let osintStage: PipelineStageStatus = 'idle';
       let osintErrors: SourceError[] = [];
 
-      try {
-        resolvedOsint = await searchVehicleOsint(
-          {
-            vrm: item.candidate.normalised,
-            includeFullGuide: false,
-            vehicleContext: buildVehicleOsintContext(resolvedVehicle),
-          },
-          { mode },
-        );
-        osintStage = classifyOsintStage(resolvedOsint);
-        osintErrors = resolvedOsint.errors;
-      } catch (err) {
-        osintStage = 'error';
-        osintErrors = [toSourceError(err, 'osint')];
+      if (allowPaidOneAuto) {
+        try {
+          resolvedOsint = await searchVehicleOsint(
+            {
+              vrm: item.candidate.normalised,
+              includeFullGuide: false,
+              vehicleContext: buildVehicleOsintContext(resolvedVehicle),
+            },
+            { mode },
+          );
+          osintStage = classifyOsintStage(resolvedOsint);
+          osintErrors = resolvedOsint.errors;
+        } catch (err) {
+          osintStage = 'error';
+          osintErrors = [toSourceError(err, 'osint')];
+        }
       }
 
       const [salvageOutcome, provenanceOutcome, quickChecks] = await Promise.all([
@@ -945,7 +948,12 @@ export function App() {
                 ...row,
                 provenanceError: null,
                 salvageError: null,
-                stages: { ...row.stages, provenance: 'running', salvage: 'running' },
+                stages: {
+                  ...row.stages,
+                  provenance: 'running',
+                  salvage: 'running',
+                  osint: row.osintData ? row.stages.osint : 'running',
+                },
               }
             : row,
         ),
@@ -956,8 +964,9 @@ export function App() {
       )?.odometerValue;
       const make = target.vehicleData?.dvla?.make ?? target.vehicleData?.dvsa?.make;
       const year = target.vehicleData?.dvla?.yearOfManufacture;
+      const shouldRunOsint = !target.osintData || !target.osintData.premium_full_guide;
 
-      const [provSettled, salvSettled] = await Promise.allSettled([
+      const [provSettled, salvSettled, osintSettled] = await Promise.allSettled([
         fetchVehicleProvenance(target.candidate.normalised, latestMileage, {
           mode: apiMode,
           make,
@@ -968,6 +977,16 @@ export function App() {
           make,
           yearOfManufacture: year,
         }),
+        shouldRunOsint
+          ? searchVehicleOsint(
+              {
+                vrm: target.candidate.normalised,
+                includeFullGuide: true,
+                vehicleContext: buildVehicleOsintContext(target.vehicleData),
+              },
+              { mode: apiMode },
+            )
+          : Promise.resolve(target.osintData!),
       ]);
 
       const provData = provSettled.status === 'fulfilled' ? provSettled.value : null;
@@ -984,6 +1003,7 @@ export function App() {
             ? salvSettled.reason.message
             : 'Salvage lookup failed.'
           : null;
+      const osintData = osintSettled.status === 'fulfilled' ? osintSettled.value : null;
 
       setBatchItems((prev) =>
         prev.map((row) => {
@@ -994,6 +1014,7 @@ export function App() {
             provenanceError: provErr,
             salvageData: salvData ?? row.salvageData,
             salvageError: salvErr,
+            osintData: osintData ?? row.osintData,
             stages: {
               ...row.stages,
               provenance: provData
@@ -1002,6 +1023,7 @@ export function App() {
                   : 'success'
                 : 'error',
               salvage: salvData ? 'success' : 'error',
+              osint: osintData ? classifyOsintStage(osintData) : shouldRunOsint ? 'error' : row.stages.osint,
             },
             completedAt: new Date().toISOString(),
           };

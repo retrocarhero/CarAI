@@ -1,0 +1,11 @@
+User-agent: *
+Allow: /
+Allow: /check
+Allow: /sample-report
+Allow: /pricing
+Allow: /guides
+Allow: /privacy
+Allow: /terms
+Disallow: /account
+Disallow: /check/
+Disallow: /app

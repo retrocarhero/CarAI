@@ -3,6 +3,7 @@ import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cor
 type CheckoutPlanId =
   | 'buyer_pass'
   | 'single_check'
+  | 'bundle_2'
   | 'bundle_3'
   | 'bundle_5'
   | 'bundle_10'
@@ -12,6 +13,7 @@ interface CheckoutRequest {
   plan: CheckoutPlanId;
   successUrl?: string;
   cancelUrl?: string;
+  affiliateCode?: string;
 }
 
 interface PlanSpec {
@@ -28,7 +30,6 @@ const PLAN_SPECS: Record<CheckoutPlanId, PlanSpec> = {
     mode: 'payment',
     credits: 1,
     priceEnvKey: 'STRIPE_PRICE_SINGLE_CHECK',
-    fallbackPriceEnvKey: 'STRIPE_PRICE_BUYER_PASS',
   },
   buyer_pass: {
     planTier: 'buyer_pass',
@@ -36,12 +37,17 @@ const PLAN_SPECS: Record<CheckoutPlanId, PlanSpec> = {
     credits: 3,
     priceEnvKey: 'STRIPE_PRICE_BUYER_PASS',
   },
+  bundle_2: {
+    planTier: 'buyer_pass',
+    mode: 'payment',
+    credits: 2,
+    priceEnvKey: 'STRIPE_PRICE_BUNDLE_2',
+  },
   bundle_3: {
     planTier: 'buyer_pass',
     mode: 'payment',
     credits: 3,
     priceEnvKey: 'STRIPE_PRICE_BUNDLE_3',
-    fallbackPriceEnvKey: 'STRIPE_PRICE_BUYER_PASS',
   },
   bundle_5: {
     planTier: 'buyer_pass',
@@ -117,7 +123,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const spec = PLAN_SPECS[body.plan];
   if (!spec) {
     return errorResponse(
-      'Specify plan as "single_check", "buyer_pass", "bundle_3", "bundle_5", "bundle_10", or "trade_pro".',
+      'Specify plan as "single_check", "buyer_pass", "bundle_2", "bundle_3", "bundle_5", "bundle_10", or "trade_pro".',
       400,
     );
   }
@@ -153,15 +159,24 @@ Deno.serve(async (req: Request): Promise<Response> => {
   form.set('success_url', successUrl);
   form.set('cancel_url', cancelUrl);
   form.set('client_reference_id', user.id);
+  const rawAffiliate = typeof body.affiliateCode === 'string' ? body.affiliateCode.trim().toUpperCase() : '';
+  const safeAffiliate = /^[A-Z0-9_-]{2,32}$/.test(rawAffiliate) ? rawAffiliate : '';
+
   form.set('metadata[user_id]', user.id);
   form.set('metadata[plan_tier]', spec.planTier);
   form.set('metadata[bundle_id]', body.plan);
+  if (safeAffiliate) {
+    form.set('metadata[affiliate_code]', safeAffiliate);
+  }
   if (spec.credits > 0) {
     form.set('metadata[credits]', String(spec.credits));
   }
   if (mode === 'subscription') {
     form.set('subscription_data[metadata][user_id]', user.id);
     form.set('subscription_data[metadata][plan_tier]', spec.planTier);
+    if (safeAffiliate) {
+      form.set('subscription_data[metadata][affiliate_code]', safeAffiliate);
+    }
   }
   if (user.email) {
     form.set('customer_email', user.email);

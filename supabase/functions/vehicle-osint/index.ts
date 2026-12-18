@@ -1,5 +1,10 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
-import { checkUserRateLimit, logApiUsage, requireAuthenticatedUser } from '../_shared/auth.ts';
+import {
+  checkUserRateLimit,
+  getSupabaseServerConfig,
+  logApiUsage,
+  requireAuthenticatedUser,
+} from '../_shared/auth.ts';
 import { checkVehiclePaidAccess, commitVehicleCreditUnlock } from '../_shared/entitlements.ts';
 import {
   generateTop3Checks,
@@ -1283,6 +1288,99 @@ ${JSON.stringify(visionHighlights)}`;
   return JSON.parse(text) as GeminiStructuredOrganic;
 }
 
+const OSINT_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+interface CachedOsintPayload {
+  discoveredVin?: string;
+  executiveSummary: string;
+  top_3_checks: string[];
+  adverts: OsintAdvert[];
+  sightings: OsintSighting[];
+  mentions: OsintWebMention[];
+  photos: OsintPhotoResult[];
+  rawCounts: VehicleOsintResult['rawCounts'];
+  errors: SourceError[];
+  fetchedAt: string;
+}
+
+async function readOsintCache(
+  vrm: string,
+  expectedMake?: string,
+  expectedYear?: number,
+): Promise<CachedOsintPayload | null> {
+  const cfg = getSupabaseServerConfig();
+  if (!cfg?.serviceKey) return null;
+  try {
+    const res = await fetch(
+      `${cfg.supabaseUrl}/rest/v1/vehicle_osint_cache?select=make,year_of_manufacture,payload,checked_at&vrm=eq.${encodeURIComponent(vrm)}&limit=1`,
+      {
+        headers: {
+          apikey: cfg.serviceKey,
+          Authorization: `Bearer ${cfg.serviceKey}`,
+        },
+      },
+    );
+    if (!res.ok) return null;
+    const rows = (await res.json().catch(() => [])) as Array<{
+      make?: string | null;
+      year_of_manufacture?: number | null;
+      payload?: CachedOsintPayload;
+      checked_at?: string;
+    }>;
+    const row = rows[0];
+    if (!row?.payload || !row.checked_at) return null;
+    if (Date.now() - Date.parse(row.checked_at) > OSINT_CACHE_TTL_MS) return null;
+    // Guard against cherished plate transfers if vehicle identity disagrees
+    if (
+      expectedMake &&
+      row.make &&
+      expectedMake.trim().toUpperCase() !== row.make.trim().toUpperCase()
+    ) {
+      return null;
+    }
+    if (
+      typeof expectedYear === 'number' &&
+      typeof row.year_of_manufacture === 'number' &&
+      expectedYear !== row.year_of_manufacture
+    ) {
+      return null;
+    }
+    return row.payload;
+  } catch {
+    return null;
+  }
+}
+
+async function writeOsintCache(
+  vrm: string,
+  payload: CachedOsintPayload,
+  make?: string,
+  year?: number,
+): Promise<void> {
+  const cfg = getSupabaseServerConfig();
+  if (!cfg?.serviceKey) return;
+  try {
+    await fetch(`${cfg.supabaseUrl}/rest/v1/vehicle_osint_cache?on_conflict=vrm`, {
+      method: 'POST',
+      headers: {
+        apikey: cfg.serviceKey,
+        Authorization: `Bearer ${cfg.serviceKey}`,
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates,return=minimal',
+      },
+      body: JSON.stringify({
+        vrm,
+        make: make?.trim().toUpperCase() || null,
+        year_of_manufacture: typeof year === 'number' ? year : null,
+        payload,
+        checked_at: new Date().toISOString(),
+      }),
+    });
+  } catch {
+    // Non-blocking cache write
+  }
+}
+
 Deno.serve(async (req: Request): Promise<Response> => {
   const preflight = handleCorsPreflight(req);
   if (preflight) return preflight;
@@ -1297,16 +1395,6 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return errorResponse(auth.message, auth.status);
   }
 
-  const withinLimit = await checkUserRateLimit(auth.user.id, 'vehicle-osint', 45);
-  if (!withinLimit) {
-    return errorResponse('Hourly Deep Web OSINT rate limit exceeded. Please try again later.', 429);
-  }
-
-  const serperApiKey = Deno.env.get('SERPER_API_KEY');
-  if (!serperApiKey) {
-    return errorResponse('Server misconfiguration: SERPER_API_KEY is not set.', 500);
-  }
-
   let body: VehicleOsintRequest;
   try {
     body = (await req.json()) as VehicleOsintRequest;
@@ -1319,10 +1407,92 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return errorResponse('Invalid UK vehicle registration mark.', 400);
   }
 
+  // Strict server-side paywall gate BEFORE firing any Serper or Gemini Vision calls
+  // so free users never consume paid OSINT or multimodal AI credits.
+  const paidAccess = await checkVehiclePaidAccess(auth.user, normalised);
+  if (!paidAccess.allowed) {
+    return errorResponse(
+      paidAccess.reason ||
+        'Unlock a full vehicle report to run Deep Web OSINT, past adverts, and photo OCR checks.',
+      403,
+    );
+  }
+
+  const withinLimit = await checkUserRateLimit(auth.user.id, 'vehicle-osint', 20);
+  if (!withinLimit) {
+    return errorResponse('Hourly Deep Web OSINT rate limit exceeded. Please try again later.', 429);
+  }
+
   const formatted = formatUkVrm(normalised);
+  const make = body.vehicleContext?.make?.trim();
+
+  // Check 24-hour OSINT cache first to avoid duplicate Serper + Gemini Vision spend
+  const cachedOsint = await readOsintCache(
+    normalised,
+    make,
+    body.vehicleContext?.yearOfManufacture,
+  );
+  if (cachedOsint) {
+    let premiumFullGuide: PremiumFullBuyingGuide | null = null;
+    let guideCached = false;
+    const cachedTop3 = Array.isArray(cachedOsint.top_3_checks) ? cachedOsint.top_3_checks : [];
+
+    if (body.includeFullGuide === true) {
+      const fullResult = await getOrGeneratePremiumFullGuide(
+        {
+          registration: formatted,
+          normalisedRegistration: normalised,
+          vehicleContext: body.vehicleContext,
+          osintSummary: cachedOsint.executiveSummary,
+        },
+        cachedTop3,
+      );
+      premiumFullGuide = fullResult.guide;
+      guideCached = fullResult.cached;
+      if (premiumFullGuide && paidAccess.requiresCreditCommit) {
+        await commitVehicleCreditUnlock(auth.user.id, normalised, {
+          vin: cachedOsint.discoveredVin,
+          make: body.vehicleContext?.make,
+          year: body.vehicleContext?.yearOfManufacture,
+        });
+      }
+    }
+
+    await logApiUsage({
+      userId: auth.user.id,
+      functionName: 'vehicle-osint',
+      provider: 'serper_gemini_cache',
+      vrm: normalised,
+      statusCode: 200,
+      latencyMs: Date.now() - startedAt,
+      estCostPence: 0,
+    });
+
+    return jsonResponse({
+      vrm: formatted,
+      normalisedVrm: normalised,
+      discoveredVin: cachedOsint.discoveredVin,
+      executiveSummary: cachedOsint.executiveSummary,
+      top_3_checks: cachedTop3,
+      premium_full_guide: premiumFullGuide,
+      ...(premiumFullGuide ? { guide_cached: guideCached } : {}),
+      adverts: cachedOsint.adverts,
+      sightings: cachedOsint.sightings,
+      mentions: cachedOsint.mentions,
+      photos: cachedOsint.photos,
+      rawCounts: cachedOsint.rawCounts,
+      errors: cachedOsint.errors,
+      fetchedAt: cachedOsint.fetchedAt,
+    } satisfies VehicleOsintResult);
+  }
+
+  const serperApiKey = Deno.env.get('SERPER_API_KEY');
+  if (!serperApiKey) {
+    return errorResponse('Server misconfiguration: SERPER_API_KEY is not set.', 500);
+  }
+
   const hasSeparateSpaced = formatted !== normalised;
   const vrmExpr = hasSeparateSpaced ? `("${formatted}" OR "${normalised}")` : `"${normalised}"`;
-  const make = body.vehicleContext?.make?.trim();
 
   // 1. Separate Unspaced & Spaced Serper Queries (Search + Images)
   const searchUnspaced = `"${normalised}"`;
@@ -1961,11 +2131,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     osintSummary: executiveSummary,
   };
 
-  const [top3Checks, paidAccess] = await Promise.all([
-    generateTop3Checks(guidePromptInput),
-    checkVehiclePaidAccess(auth.user, normalised),
-  ]);
-
+  const top3Checks = await generateTop3Checks(guidePromptInput);
   const isPaidEntitled = paidAccess.allowed;
   let premiumFullGuide: PremiumFullBuyingGuide | null = null;
   let guideCached = false;
@@ -1983,12 +2149,35 @@ Deno.serve(async (req: Request): Promise<Response> => {
     }
   }
 
-  // Server-side paywall enforcement (#26): strip full advert/sighting/photo URLs for non-entitled
-  // Free users while preserving exact `rawCounts`, executiveSummary, and free `top_3_checks`.
-  const safeAdverts = isPaidEntitled ? adverts : [];
-  const safeSightings = isPaidEntitled ? sightings : [];
-  const safeMentions = isPaidEntitled ? mentions : [];
-  const safePhotos = isPaidEntitled ? verifiedPhotos : [];
+  const fetchedAt = new Date().toISOString();
+  const rawCounts = {
+    organicConsidered: rawOrganics.length,
+    organicRetained: adverts.length + sightings.length,
+    advertsFound: adverts.length,
+    sightingsFound: sightings.length,
+    imagesFound: verifiedPhotos.length,
+  };
+
+  // Persist to 24-hour cache (only when no fatal upstream error wiped results)
+  if (errors.length === 0 || adverts.length > 0 || sightings.length > 0 || verifiedPhotos.length > 0) {
+    await writeOsintCache(
+      normalised,
+      {
+        discoveredVin,
+        executiveSummary,
+        top_3_checks: top3Checks,
+        adverts,
+        sightings,
+        mentions,
+        photos: verifiedPhotos,
+        rawCounts,
+        errors,
+        fetchedAt,
+      },
+      make,
+      body.vehicleContext?.yearOfManufacture,
+    );
+  }
 
   await logApiUsage({
     userId: auth.user.id,
@@ -2003,24 +2192,18 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const response: VehicleOsintResult = {
     vrm: formatted,
     normalisedVrm: normalised,
-    discoveredVin: isPaidEntitled ? discoveredVin : undefined,
+    discoveredVin,
     executiveSummary,
     top_3_checks: top3Checks,
     premium_full_guide: premiumFullGuide,
     ...(premiumFullGuide ? { guide_cached: guideCached } : {}),
-    adverts: safeAdverts,
-    sightings: safeSightings,
-    mentions: safeMentions,
-    photos: safePhotos,
-    rawCounts: {
-      organicConsidered: rawOrganics.length,
-      organicRetained: adverts.length + sightings.length,
-      advertsFound: adverts.length,
-      sightingsFound: sightings.length,
-      imagesFound: verifiedPhotos.length,
-    },
+    adverts,
+    sightings,
+    mentions,
+    photos: verifiedPhotos,
+    rawCounts,
     errors,
-    fetchedAt: new Date().toISOString(),
+    fetchedAt,
   };
 
   return jsonResponse(response);
