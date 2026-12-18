@@ -1,6 +1,7 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
 import { checkUserRateLimit, logApiUsage, requireAuthenticatedUser } from '../_shared/auth.ts';
 import { checkVehiclePaidAccess } from '../_shared/entitlements.ts';
+import { verifyInternalTradeReportCall } from '../_shared/trade.ts';
 import type { GeminiGenerateContentResponse } from '../_shared/types.ts';
 
 const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
@@ -151,16 +152,6 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   const startedAt = Date.now();
-  const auth = await requireAuthenticatedUser(req);
-  if (!auth.ok) {
-    return errorResponse(auth.message, auth.status);
-  }
-
-  const withinLimit = await checkUserRateLimit(auth.user.id, 'viewing-copilot', 40);
-  if (!withinLimit) {
-    return errorResponse('Hourly Viewing Co-Pilot rate limit exceeded.', 429);
-  }
-
   let body: CopilotRequest;
   try {
     body = (await req.json()) as CopilotRequest;
@@ -169,12 +160,29 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   const normalisedVrm = (body.vrm ?? '').trim().toUpperCase().replace(/\s+/g, '');
-  const access = await checkVehiclePaidAccess(auth.user, normalisedVrm);
-  if (!access.allowed) {
-    return errorResponse(
-      access.reason || 'On-Site Viewing Co-Pilot requires Buyer Pass or Trade Pro.',
-      403,
-    );
+  const internalTrade = await verifyInternalTradeReportCall(req, normalisedVrm);
+  let effectiveUserId: string;
+  if (internalTrade.ok) {
+    effectiveUserId = internalTrade.userId;
+  } else {
+    const auth = await requireAuthenticatedUser(req);
+    if (!auth.ok) {
+      return errorResponse(auth.message, auth.status);
+    }
+    effectiveUserId = auth.user.id;
+
+    const withinLimit = await checkUserRateLimit(effectiveUserId, 'viewing-copilot', 40);
+    if (!withinLimit) {
+      return errorResponse('Hourly Viewing Co-Pilot rate limit exceeded.', 429);
+    }
+
+    const access = await checkVehiclePaidAccess(auth.user, normalisedVrm);
+    if (!access.allowed) {
+      return errorResponse(
+        access.reason || 'On-Site Viewing Co-Pilot requires Buyer Pass or Trade Pro.',
+        403,
+      );
+    }
   }
 
   try {
@@ -226,7 +234,7 @@ RULES:
         ADVERT_CROSSCHECK_SCHEMA as unknown as Record<string, unknown>,
       );
       await logApiUsage({
-        userId: auth.user.id,
+        userId: effectiveUserId,
         functionName: 'viewing-copilot',
         provider: 'gemini',
         vrm: normalisedVrm,

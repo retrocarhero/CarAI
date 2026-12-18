@@ -432,6 +432,8 @@ export interface VehicleProvenanceRequest {
   make?: string;
   yearOfManufacture?: number;
   forceLive?: boolean;
+  /** Optional valuation provider preference; B2B trade searches use `'brego'` directly to match cost config. */
+  valuationProvider?: 'autotrader' | 'brego';
 }
 
 export interface VehicleProvenanceResponse {

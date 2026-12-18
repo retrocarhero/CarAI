@@ -417,3 +417,67 @@ export async function fetchPricingConfig(): Promise<{
   const endpoints = epRes.ok ? ((await epRes.json().catch(() => [])) as EndpointCostRow[]) : [];
   return { settings: setRows[0] ?? defaults, endpoints };
 }
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  if (a.length === 0 || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+/**
+ * Verifies an internal server-to-server call originating from `trade-report` after a
+ * dealer credit has already been atomically reserved.
+ * Requires BOTH:
+ *  1. `x-internal-trade-key` matching `SUPABASE_SERVICE_ROLE_KEY` (constant-time)
+ *  2. `x-trade-report-id` pointing to a `pending` `dealer_reports` row with a reserved
+ *     credit matching `expectedNormalisedVrm`.
+ * Never grants access to browsers and never deducts consumer `buyer_pass` credits.
+ */
+export async function verifyInternalTradeReportCall(
+  req: Request,
+  expectedNormalisedVrm: string,
+): Promise<{ ok: true; reportId: string; organisationId: string; userId: string } | { ok: false }> {
+  const internalKey = req.headers.get('x-internal-trade-key')?.trim() ?? '';
+  const reportId = req.headers.get('x-trade-report-id')?.trim() ?? '';
+  if (!internalKey || !reportId) return { ok: false };
+
+  const cfg = getSupabaseServerConfig();
+  if (!cfg?.serviceKey || !timingSafeStringEqual(internalKey, cfg.serviceKey)) {
+    return { ok: false };
+  }
+
+  const vrm = expectedNormalisedVrm.trim().toUpperCase().replace(/\s+/g, '');
+  if (!vrm) return { ok: false };
+
+  try {
+    const res = await fetch(
+      `${cfg.supabaseUrl}/rest/v1/dealer_reports?id=eq.${encodeURIComponent(reportId)}&normalised_vrm=eq.${encodeURIComponent(vrm)}&status=eq.pending&credit_reservation_id=not.is.null&select=id,organisation_id,created_by_user_id&limit=1`,
+      {
+        headers: {
+          apikey: cfg.serviceKey,
+          Authorization: `Bearer ${cfg.serviceKey}`,
+          Accept: 'application/json',
+        },
+      },
+    );
+    if (!res.ok) return { ok: false };
+    const rows = (await res.json().catch(() => [])) as Array<{
+      id: string;
+      organisation_id: string;
+      created_by_user_id: string;
+    }>;
+    const row = rows[0];
+    if (!row) return { ok: false };
+    return {
+      ok: true,
+      reportId: row.id,
+      organisationId: row.organisation_id,
+      userId: row.created_by_user_id,
+    };
+  } catch {
+    return { ok: false };
+  }
+}

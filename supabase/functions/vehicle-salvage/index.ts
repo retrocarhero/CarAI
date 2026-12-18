@@ -9,6 +9,7 @@ import {
   checkVehiclePaidAccess,
   commitVehicleCreditUnlock,
 } from '../_shared/entitlements.ts';
+import { verifyInternalTradeReportCall } from '../_shared/trade.ts';
 import type {
   SalvageCheckRequest,
   SalvageCheckResponse,
@@ -262,22 +263,28 @@ Deno.serve(async (req: Request): Promise<Response> => {
   let requiresCreditCommit = false;
 
   if (!isSandboxMode) {
-    const auth = await requireAuthenticatedUser(req);
-    if (!auth.ok) {
-      return jsonResponse({ success: false, error: auth.message }, auth.status);
-    }
-    authedUserId = auth.user.id;
+    const internalTrade = await verifyInternalTradeReportCall(req, vrm);
+    if (internalTrade.ok) {
+      authedUserId = internalTrade.userId;
+      requiresCreditCommit = false;
+    } else {
+      const auth = await requireAuthenticatedUser(req);
+      if (!auth.ok) {
+        return jsonResponse({ success: false, error: auth.message }, auth.status);
+      }
+      authedUserId = auth.user.id;
 
-    const withinLimit = await checkUserRateLimit(authedUserId, 'vehicle-salvage', RATE_LIMIT_PER_HOUR);
-    if (!withinLimit) {
-      return errorResponse('Hourly salvage lookup rate limit exceeded. Please try again later.', 429);
-    }
+      const withinLimit = await checkUserRateLimit(authedUserId, 'vehicle-salvage', RATE_LIMIT_PER_HOUR);
+      if (!withinLimit) {
+        return errorResponse('Hourly salvage lookup rate limit exceeded. Please try again later.', 429);
+      }
 
-    const access = await checkVehiclePaidAccess(auth.user, vrm);
-    if (!access.allowed) {
-      return jsonResponse({ success: false, error: access.reason }, 403);
+      const access = await checkVehiclePaidAccess(auth.user, vrm);
+      if (!access.allowed) {
+        return jsonResponse({ success: false, error: access.reason }, 403);
+      }
+      requiresCreditCommit = access.requiresCreditCommit;
     }
-    requiresCreditCommit = access.requiresCreditCommit;
   }
 
   // Check vehicle_salvage_cache with identity verification (prevents cherished plate transfer bleed)

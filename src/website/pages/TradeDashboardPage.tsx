@@ -20,6 +20,10 @@ import { useAuth } from '../../contexts/AuthContext';
 import { AuthScreen } from '../../components/AuthScreen';
 import { UkPlateBadge } from '../../components/UkPlateBadge';
 import {
+  TradeReportViewerModal,
+  type DealerReportDetail,
+} from '../components/TradeReportViewerModal';
+import {
   fetchPublicTradePackages,
   formatPence,
   formatVerificationStatus,
@@ -125,6 +129,10 @@ export const TradeDashboardPage: FC<{ affiliate?: AffiliateAttribution | null }>
   const [generating, setGenerating] = useState(false);
   const [busyPkg, setBusyPkg] = useState<string | null>(null);
   const [message, setMessage] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+  const [viewerOpen, setViewerOpen] = useState(false);
+  const [viewerLoading, setViewerLoading] = useState(false);
+  const [viewerError, setViewerError] = useState<string | null>(null);
+  const [viewerReport, setViewerReport] = useState<DealerReportDetail | null>(null);
 
   // Resubmit info form
   const [extraNotes, setExtraNotes] = useState('');
@@ -206,12 +214,31 @@ export const TradeDashboardPage: FC<{ affiliate?: AffiliateAttribution | null }>
     }
   };
 
+  const handleOpenReport = async (reportId: string) => {
+    setViewerOpen(true);
+    setViewerLoading(true);
+    setViewerError(null);
+    setViewerReport(null);
+    try {
+      const res = await invokeTradeFunction<{ report: DealerReportDetail }>('trade-report', {
+        action: 'get',
+        reportId,
+      });
+      setViewerReport(res.report);
+    } catch (err) {
+      setViewerError(err instanceof Error ? err.message : 'Unable to load saved report.');
+    } finally {
+      setViewerLoading(false);
+    }
+  };
+
   const handleGenerateReport = async (normalisedVrm: string) => {
     setGenerating(true);
     setMessage(null);
     try {
       const requestId = `${normalisedVrm}-${Date.now()}`;
       const res = await invokeTradeFunction<{
+        reportId?: string;
         vrm: string;
         status: string;
         balanceAfter: number;
@@ -221,6 +248,9 @@ export const TradeDashboardPage: FC<{ affiliate?: AffiliateAttribution | null }>
         text: `Report generated for ${res.vrm} (${res.status}). Remaining credits: ${res.balanceAfter}.`,
       });
       await refresh();
+      if (res.reportId) {
+        void handleOpenReport(res.reportId);
+      }
     } catch (err) {
       setMessage({
         tone: 'err',
@@ -627,6 +657,13 @@ export const TradeDashboardPage: FC<{ affiliate?: AffiliateAttribution | null }>
                           </div>
                         </div>
                         <div className="flex items-center gap-2 text-xs">
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenReport(r.id)}
+                            className="rounded-lg bg-[#0057FF] px-3 py-1.5 font-semibold text-white hover:bg-[#0046D5]"
+                          >
+                            View report
+                          </button>
                           <Link
                             to={`/check/${encodeURIComponent(r.normalised_vrm)}`}
                             className="rounded-lg border border-slate-200 px-3 py-1.5 font-semibold text-slate-800 hover:bg-slate-50"
@@ -949,6 +986,14 @@ export const TradeDashboardPage: FC<{ affiliate?: AffiliateAttribution | null }>
           )}
         </div>
       </div>
+
+      <TradeReportViewerModal
+        open={viewerOpen}
+        loading={viewerLoading}
+        error={viewerError}
+        report={viewerReport}
+        onClose={() => setViewerOpen(false)}
+      />
     </SiteLayout>
   );
 };

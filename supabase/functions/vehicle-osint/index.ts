@@ -6,6 +6,7 @@ import {
   requireAuthenticatedUser,
 } from '../_shared/auth.ts';
 import { checkVehiclePaidAccess, commitVehicleCreditUnlock } from '../_shared/entitlements.ts';
+import { verifyInternalTradeReportCall } from '../_shared/trade.ts';
 import {
   generateTop3Checks,
   getOrGeneratePremiumFullGuide,
@@ -1390,11 +1391,6 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   const startedAt = Date.now();
-  const auth = await requireAuthenticatedUser(req);
-  if (!auth.ok) {
-    return errorResponse(auth.message, auth.status);
-  }
-
   let body: VehicleOsintRequest;
   try {
     body = (await req.json()) as VehicleOsintRequest;
@@ -1407,20 +1403,37 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return errorResponse('Invalid UK vehicle registration mark.', 400);
   }
 
-  // Strict server-side paywall gate BEFORE firing any Serper or Gemini Vision calls
-  // so free users never consume paid OSINT or multimodal AI credits.
-  const paidAccess = await checkVehiclePaidAccess(auth.user, normalised);
-  if (!paidAccess.allowed) {
-    return errorResponse(
-      paidAccess.reason ||
-        'Unlock a full vehicle report to run Deep Web OSINT, past adverts, and photo OCR checks.',
-      403,
-    );
-  }
+  // Allow verified internal B2B trade-report calls (dealer credit already reserved)
+  // without deducting consumer buyer_pass credits; otherwise enforce user auth + paywall.
+  const internalTrade = await verifyInternalTradeReportCall(req, normalised);
+  let effectiveUserId: string;
+  let paidAccess: { allowed: boolean; requiresCreditCommit: boolean; reason?: string };
 
-  const withinLimit = await checkUserRateLimit(auth.user.id, 'vehicle-osint', 20);
-  if (!withinLimit) {
-    return errorResponse('Hourly Deep Web OSINT rate limit exceeded. Please try again later.', 429);
+  if (internalTrade.ok) {
+    effectiveUserId = internalTrade.userId;
+    paidAccess = { allowed: true, requiresCreditCommit: false };
+  } else {
+    const auth = await requireAuthenticatedUser(req);
+    if (!auth.ok) {
+      return errorResponse(auth.message, auth.status);
+    }
+    effectiveUserId = auth.user.id;
+
+    // Strict server-side paywall gate BEFORE firing any Serper or Gemini Vision calls
+    // so free users never consume paid OSINT or multimodal AI credits.
+    paidAccess = await checkVehiclePaidAccess(auth.user, normalised);
+    if (!paidAccess.allowed) {
+      return errorResponse(
+        paidAccess.reason ||
+          'Unlock a full vehicle report to run Deep Web OSINT, past adverts, and photo OCR checks.',
+        403,
+      );
+    }
+
+    const withinLimit = await checkUserRateLimit(effectiveUserId, 'vehicle-osint', 20);
+    if (!withinLimit) {
+      return errorResponse('Hourly Deep Web OSINT rate limit exceeded. Please try again later.', 429);
+    }
   }
 
   const formatted = formatUkVrm(normalised);
@@ -1450,7 +1463,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
       premiumFullGuide = fullResult.guide;
       guideCached = fullResult.cached;
       if (premiumFullGuide && paidAccess.requiresCreditCommit) {
-        await commitVehicleCreditUnlock(auth.user.id, normalised, {
+        await commitVehicleCreditUnlock(effectiveUserId, normalised, {
           vin: cachedOsint.discoveredVin,
           make: body.vehicleContext?.make,
           year: body.vehicleContext?.yearOfManufacture,
@@ -1459,7 +1472,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     }
 
     await logApiUsage({
-      userId: auth.user.id,
+      userId: effectiveUserId,
       functionName: 'vehicle-osint',
       provider: 'serper_gemini_cache',
       vrm: normalised,
@@ -2141,7 +2154,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     premiumFullGuide = fullResult.guide;
     guideCached = fullResult.cached;
     if (premiumFullGuide && paidAccess.requiresCreditCommit) {
-      await commitVehicleCreditUnlock(auth.user.id, normalised, {
+      await commitVehicleCreditUnlock(effectiveUserId, normalised, {
         vin: discoveredVin,
         make: body.vehicleContext?.make,
         year: body.vehicleContext?.yearOfManufacture,
@@ -2180,7 +2193,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   await logApiUsage({
-    userId: auth.user.id,
+    userId: effectiveUserId,
     functionName: 'vehicle-osint',
     provider: 'serper_gemini',
     vrm: normalised,

@@ -9,6 +9,7 @@ import {
   checkVehiclePaidAccess,
   commitVehicleCreditUnlock,
 } from '../_shared/entitlements.ts';
+import { verifyInternalTradeReportCall } from '../_shared/trade.ts';
 import type {
   ProvenanceColourChange,
   ProvenanceFinanceItem,
@@ -331,26 +332,32 @@ Deno.serve(async (req: Request): Promise<Response> => {
   let requiresCreditCommit = false;
 
   if (!isSandboxMode) {
-    const auth = await requireAuthenticatedUser(req);
-    if (!auth.ok) {
-      return jsonResponse({ success: false, error: auth.message }, auth.status);
-    }
-    authedUserId = auth.user.id;
+    const internalTrade = await verifyInternalTradeReportCall(req, vrm);
+    if (internalTrade.ok) {
+      authedUserId = internalTrade.userId;
+      requiresCreditCommit = false;
+    } else {
+      const auth = await requireAuthenticatedUser(req);
+      if (!auth.ok) {
+        return jsonResponse({ success: false, error: auth.message }, auth.status);
+      }
+      authedUserId = auth.user.id;
 
-    const withinLimit = await checkUserRateLimit(
-      authedUserId,
-      'vehicle-provenance',
-      RATE_LIMIT_PER_HOUR,
-    );
-    if (!withinLimit) {
-      return errorResponse('Hourly provenance lookup rate limit exceeded. Please retry later.', 429);
-    }
+      const withinLimit = await checkUserRateLimit(
+        authedUserId,
+        'vehicle-provenance',
+        RATE_LIMIT_PER_HOUR,
+      );
+      if (!withinLimit) {
+        return errorResponse('Hourly provenance lookup rate limit exceeded. Please retry later.', 429);
+      }
 
-    const access = await checkVehiclePaidAccess(auth.user, vrm);
-    if (!access.allowed) {
-      return jsonResponse({ success: false, error: access.reason }, 403);
+      const access = await checkVehiclePaidAccess(auth.user, vrm);
+      if (!access.allowed) {
+        return jsonResponse({ success: false, error: access.reason }, 403);
+      }
+      requiresCreditCommit = access.requiresCreditCommit;
     }
-    requiresCreditCommit = access.requiresCreditCommit;
   }
 
   // Short 15-min dedup cache only (prevents accidental double-clicks; never serves 7-day stale Finance/Stolen!)
@@ -400,12 +407,15 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return errorResponse('Server misconfiguration: ONE_AUTO_API_KEY is not set.', 500);
   }
 
+  const preferBrego = body.valuationProvider === 'brego';
   const autoCheckUrl = `${baseUrl}/experian/autocheck/v3?vehicle_registration_mark=${encodeURIComponent(vrm)}`;
+  const bregoUrl = `${baseUrl}/brego/valuationfromvrm/v2?vehicle_registration_mark=${encodeURIComponent(vrm)}&current_mileage=${mileageUsed}`;
   const autoTraderUrl = `${baseUrl}/autotrader/valuationfromvrm/v2?vehicle_registration_mark=${encodeURIComponent(vrm)}&current_mileage=${mileageUsed}`;
+  const primaryValuationUrl = preferBrego ? bregoUrl : autoTraderUrl;
 
   const [autoCheckSettled, valuationSettled] = await Promise.allSettled([
     fetchOneAutoJson(autoCheckUrl, oneAutoApiKey),
-    fetchOneAutoJson(autoTraderUrl, oneAutoApiKey),
+    fetchOneAutoJson(primaryValuationUrl, oneAutoApiKey),
   ]);
 
   const errors: string[] = [];
@@ -443,7 +453,25 @@ Deno.serve(async (req: Request): Promise<Response> => {
       payload?.result && typeof payload.result === 'object'
         ? (payload.result as Record<string, unknown>)
         : null;
-    if (ok && payload?.success && resultObj) {
+    if (preferBrego) {
+      if (ok && payload?.success && resultObj) {
+        const retailAvg = asCleanNumber(resultObj.retail_average_valuation);
+        const tradeAvg = asCleanNumber(resultObj.trade_average_valuation);
+        valuation = {
+          provider: 'Brego',
+          vehicleDesc: null,
+          mileageUsed,
+          mileageAssumed,
+          retailValuation: retailAvg,
+          privateValuation:
+            retailAvg && tradeAvg ? Math.round((retailAvg + tradeAvg) / 2) : null,
+          partExchangeValuation: asCleanNumber(resultObj.trade_low_valuation) ?? tradeAvg,
+          tradeValuation: tradeAvg,
+        };
+      } else {
+        errors.push(`Brego Valuation: ${extractOneAutoError(payload, status)}`);
+      }
+    } else if (ok && payload?.success && resultObj) {
       valuation = {
         provider: 'Auto Trader',
         vehicleDesc: asCleanString(resultObj.vehicle_desc),
@@ -456,7 +484,6 @@ Deno.serve(async (req: Request): Promise<Response> => {
       };
     } else {
       try {
-        const bregoUrl = `${baseUrl}/brego/valuationfromvrm/v2?vehicle_registration_mark=${encodeURIComponent(vrm)}&current_mileage=${mileageUsed}`;
         const bregoRes = await fetchOneAutoJson(bregoUrl, oneAutoApiKey);
         const bResult =
           bregoRes.payload?.result && typeof bregoRes.payload.result === 'object'
