@@ -3,6 +3,7 @@ import {
   PARTNER_ACTION_ROLE_POLICY,
   checkPartnerScopePolicy,
   isValidPartnerIdempotencyKey,
+  mapExternalRoleToCarAiRole,
   resolveEffectivePartnerRole,
   validatePartnerRedirectUrl,
 } from '../partnerIntegration';
@@ -45,26 +46,55 @@ describe('partnerIntegration security & contract helpers', () => {
       expect(res.ok).toBe(false);
     });
 
-    it('allows exact allowlisted HTTPS origins and localhost when explicitly allowlisted', () => {
+    it('allows exact allowlisted HTTPS origins and permits loopback ONLY in sandbox_redirect_origins when live billing is off', () => {
       const prod = validatePartnerRedirectUrl(
         'https://app.dealshield.co.uk/settings/billing?ok=1',
         ['https://app.dealshield.co.uk'],
         fallback,
+        { isLiveBilling: true },
       );
       expect(prod).toEqual({
         ok: true,
         url: 'https://app.dealshield.co.uk/settings/billing?ok=1',
       });
 
-      const local = validatePartnerRedirectUrl(
-        'http://localhost:3000/billing',
-        ['http://localhost:3000'],
+      const localSandbox = validatePartnerRedirectUrl(
+        'http://127.0.0.1:3000/auth/callback?checkout=success',
+        [],
         fallback,
+        {
+          sandboxRedirectOrigins: ['http://127.0.0.1:3000'],
+          isLiveBilling: false,
+        },
       );
-      expect(local).toEqual({
+      expect(localSandbox).toEqual({
         ok: true,
-        url: 'http://localhost:3000/billing',
+        url: 'http://127.0.0.1:3000/auth/callback?checkout=success',
       });
+
+      // Loopback MUST be blocked when live billing is active, even if listed in sandbox_redirect_origins
+      const localLive = validatePartnerRedirectUrl(
+        'http://127.0.0.1:3000/auth/callback?checkout=success',
+        ['http://127.0.0.1:3000'],
+        fallback,
+        {
+          sandboxRedirectOrigins: ['http://127.0.0.1:3000'],
+          isLiveBilling: true,
+        },
+      );
+      expect(localLive.ok).toBe(false);
+
+      // Loopback MUST be blocked if only listed in allowed_redirect_origins (production list rejects loopback)
+      const localWrongList = validatePartnerRedirectUrl(
+        'http://127.0.0.1:3000/billing',
+        ['http://127.0.0.1:3000'],
+        fallback,
+        {
+          sandboxRedirectOrigins: [],
+          isLiveBilling: false,
+        },
+      );
+      expect(localWrongList.ok).toBe(false);
     });
   });
 
@@ -154,6 +184,71 @@ describe('partnerIntegration security & contract helpers', () => {
         allowedRoles: PARTNER_ACTION_ROLE_POLICY.generate_report,
       });
       expect(genRes).toEqual({ ok: false, code: 'INSUFFICIENT_ROLE' });
+    });
+
+    it('maps DealShield roles (owner, admin, manager, sales, inspector) safely without unauthorised credit purchases', () => {
+      expect(mapExternalRoleToCarAiRole('owner', 'dealshield')).toBe('owner');
+      expect(mapExternalRoleToCarAiRole('admin', 'dealshield')).toBe('manager');
+      expect(mapExternalRoleToCarAiRole('manager', 'dealshield')).toBe('buyer');
+      expect(mapExternalRoleToCarAiRole('sales', 'dealshield')).toBe('viewer');
+      expect(mapExternalRoleToCarAiRole('inspector', 'dealshield')).toBe('viewer');
+
+      // DealShield manager can generate reports, CANNOT initiate credit checkout
+      expect(
+        resolveEffectivePartnerRole({
+          carAiMembership: null,
+          requestedRole: 'manager',
+          partnerSlug: 'dealshield',
+          allowedRoles: PARTNER_ACTION_ROLE_POLICY.generate_report,
+        }),
+      ).toEqual({ ok: true, role: 'buyer', source: 'partner_delegated' });
+
+      expect(
+        resolveEffectivePartnerRole({
+          carAiMembership: null,
+          requestedRole: 'manager',
+          partnerSlug: 'dealshield',
+          allowedRoles: PARTNER_ACTION_ROLE_POLICY.create_checkout,
+        }),
+      ).toEqual({ ok: false, code: 'INSUFFICIENT_ROLE' });
+
+      // DealShield sales & inspector are read-only unless explicitly elevated in Car AI
+      expect(
+        resolveEffectivePartnerRole({
+          carAiMembership: null,
+          requestedRole: 'inspector',
+          partnerSlug: 'dealshield',
+          allowedRoles: PARTNER_ACTION_ROLE_POLICY.generate_report,
+        }),
+      ).toEqual({ ok: false, code: 'INSUFFICIENT_ROLE' });
+
+      expect(
+        resolveEffectivePartnerRole({
+          carAiMembership: null,
+          requestedRole: 'sales',
+          partnerSlug: 'dealshield',
+          allowedRoles: PARTNER_ACTION_ROLE_POLICY.list_reports,
+        }),
+      ).toEqual({ ok: true, role: 'viewer', source: 'partner_delegated' });
+
+      // DealShield admin can open billing checkout unless Car AI explicitly restricts them
+      expect(
+        resolveEffectivePartnerRole({
+          carAiMembership: null,
+          requestedRole: 'admin',
+          partnerSlug: 'dealshield',
+          allowedRoles: PARTNER_ACTION_ROLE_POLICY.create_checkout,
+        }),
+      ).toEqual({ ok: true, role: 'manager', source: 'partner_delegated' });
+
+      expect(
+        resolveEffectivePartnerRole({
+          carAiMembership: { role: 'viewer', status: 'active' },
+          requestedRole: 'admin',
+          partnerSlug: 'dealshield',
+          allowedRoles: PARTNER_ACTION_ROLE_POLICY.create_checkout,
+        }),
+      ).toEqual({ ok: false, code: 'INSUFFICIENT_ROLE' });
     });
   });
 });

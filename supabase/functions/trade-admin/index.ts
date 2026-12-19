@@ -13,6 +13,7 @@ import {
 } from '../_shared/trade.ts';
 import {
   generatePrefixedSecret,
+  isLoopbackHostname,
   sha256Hex,
   type PartnerScope,
 } from '../_shared/integration.ts';
@@ -70,6 +71,7 @@ interface AdminBody {
   partnerStatus?: 'active' | 'suspended' | 'revoked';
   allowedScopes?: string[];
   allowedRedirectOrigins?: string[];
+  sandboxRedirectOrigins?: string[];
   rateLimitPerHour?: number;
   webhookUrl?: string | null;
   contactEmail?: string | null;
@@ -448,7 +450,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
   if (body.action === 'list_partner_clients') {
     const [clientsRes, linksRes] = await Promise.all([
       fetch(
-        `${cfg.supabaseUrl}/rest/v1/integration_partner_clients?select=id,slug,name,status,api_key_prefix,allowed_scopes,allowed_redirect_origins,webhook_url,rate_limit_per_hour,contact_email,notes,last_used_at,created_at,updated_at&order=created_at.desc`,
+        `${cfg.supabaseUrl}/rest/v1/integration_partner_clients?select=id,slug,name,status,api_key_prefix,allowed_scopes,allowed_redirect_origins,sandbox_redirect_origins,webhook_url,rate_limit_per_hour,contact_email,notes,last_used_at,created_at,updated_at&order=created_at.desc`,
         { headers },
       ),
       fetch(
@@ -515,7 +517,24 @@ Deno.serve(async (req: Request): Promise<Response> => {
       ? body.allowedRedirectOrigins
           .map((o) => {
             try {
-              return new URL(String(o)).origin;
+              const u = new URL(String(o));
+              return u.protocol === 'https:' && !isLoopbackHostname(u.hostname) ? u.origin : '';
+            } catch {
+              return '';
+            }
+          })
+          .filter(Boolean)
+      : [];
+
+    const sandboxOrigins = Array.isArray(body.sandboxRedirectOrigins)
+      ? body.sandboxRedirectOrigins
+          .map((o) => {
+            try {
+              const u = new URL(String(o));
+              return isLoopbackHostname(u.hostname) &&
+                (u.protocol === 'http:' || u.protocol === 'https:')
+                ? u.origin
+                : '';
             } catch {
               return '';
             }
@@ -542,6 +561,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
         api_key_hash: apiKeyHash,
         allowed_scopes: scopes.length > 0 ? scopes : VALID_PARTNER_SCOPES,
         allowed_redirect_origins: origins,
+        sandbox_redirect_origins: sandboxOrigins,
         rate_limit_per_hour: rateLimit,
         webhook_url: body.webhookUrl?.trim() || null,
         contact_email: body.contactEmail?.trim().toLowerCase() || null,
@@ -636,7 +656,23 @@ Deno.serve(async (req: Request): Promise<Response> => {
       patch.allowed_redirect_origins = body.allowedRedirectOrigins
         .map((o) => {
           try {
-            return new URL(String(o)).origin;
+            const u = new URL(String(o));
+            return u.protocol === 'https:' && !isLoopbackHostname(u.hostname) ? u.origin : '';
+          } catch {
+            return '';
+          }
+        })
+        .filter(Boolean);
+    }
+    if (Array.isArray(body.sandboxRedirectOrigins)) {
+      patch.sandbox_redirect_origins = body.sandboxRedirectOrigins
+        .map((o) => {
+          try {
+            const u = new URL(String(o));
+            return isLoopbackHostname(u.hostname) &&
+              (u.protocol === 'http:' || u.protocol === 'https:')
+              ? u.origin
+              : '';
           } catch {
             return '';
           }

@@ -14,6 +14,32 @@ export type PartnerScope =
 
 export type PartnerStaffRole = 'owner' | 'manager' | 'buyer' | 'viewer';
 
+export type ExternalActorRoleInput =
+  | PartnerStaffRole
+  | 'admin'
+  | 'sales'
+  | 'inspector';
+
+export function mapExternalRoleToCarAiRole(
+  rawRole: string | undefined,
+  partnerSlug?: string,
+): PartnerStaffRole {
+  const r = (rawRole ?? '').trim().toLowerCase();
+  const isDealShield = (partnerSlug ?? '').trim().toLowerCase() === 'dealshield';
+
+  if (r === 'owner') return 'owner';
+  if (r === 'admin') return 'manager';
+  if (r === 'manager') return isDealShield ? 'buyer' : 'manager';
+  if (r === 'buyer') return 'buyer';
+  if (r === 'sales' || r === 'inspector' || r === 'viewer') return 'viewer';
+  return 'viewer';
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '[::1]';
+}
+
 export type PartnerPolicyAction =
   | 'catalog'
   | 'identify_vehicle'
@@ -39,6 +65,10 @@ export function validatePartnerRedirectUrl(
   rawUrl: string | undefined,
   allowedOrigins: string[],
   fallbackUrl: string,
+  options?: {
+    sandboxRedirectOrigins?: string[];
+    isLiveBilling?: boolean;
+  },
 ): { ok: true; url: string } | { ok: false; error: string } {
   const trimmed = (rawUrl ?? '').trim();
   if (!trimmed) return { ok: true, url: fallbackUrl };
@@ -50,15 +80,50 @@ export function validatePartnerRedirectUrl(
     return { ok: false, error: 'Redirect URL is not a valid URL.' };
   }
 
-  const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
-  if (parsed.protocol !== 'https:' && !(isLocal && parsed.protocol === 'http:')) {
-    return { ok: false, error: 'Redirect URL must use HTTPS.' };
+  const isLoopback = isLoopbackHostname(parsed.hostname);
+  const isLiveBilling = Boolean(options?.isLiveBilling);
+
+  if (isLoopback) {
+    if (isLiveBilling) {
+      return {
+        ok: false,
+        error: 'Loopback redirect URLs are prohibited when live billing is enabled.',
+      };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { ok: false, error: 'Loopback redirect URL must use HTTP or HTTPS.' };
+    }
+    const allowedSandbox = (options?.sandboxRedirectOrigins ?? [])
+      .map((o) => {
+        try {
+          const u = new URL(o);
+          return isLoopbackHostname(u.hostname) ? u.origin.toLowerCase() : '';
+        } catch {
+          return '';
+        }
+      })
+      .filter(Boolean);
+
+    if (!allowedSandbox.includes(parsed.origin.toLowerCase())) {
+      return {
+        ok: false,
+        error: `Loopback origin "${parsed.origin}" is not in sandbox_redirect_origins.`,
+      };
+    }
+    return { ok: true, url: parsed.toString() };
+  }
+
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Production redirect URL must use HTTPS.' };
   }
 
   const normalisedAllowed = allowedOrigins
     .map((o) => {
       try {
-        return new URL(o).origin.toLowerCase();
+        const u = new URL(o);
+        return u.protocol === 'https:' && !isLoopbackHostname(u.hostname)
+          ? u.origin.toLowerCase()
+          : '';
       } catch {
         return '';
       }
@@ -68,7 +133,7 @@ export function validatePartnerRedirectUrl(
   if (normalisedAllowed.length === 0) {
     return {
       ok: false,
-      error: 'Custom redirect URLs are not enabled for this partner client.',
+      error: 'Production redirect URLs are not enabled for this partner client.',
     };
   }
 
@@ -101,7 +166,8 @@ export function checkPartnerScopePolicy(
 
 export function resolveEffectivePartnerRole(params: {
   carAiMembership?: { role: PartnerStaffRole; status: 'active' | 'invited' | 'revoked' } | null;
-  requestedRole?: PartnerStaffRole;
+  requestedRole?: ExternalActorRoleInput;
+  partnerSlug?: string;
   allowedRoles: readonly PartnerStaffRole[];
 }): { ok: true; role: PartnerStaffRole; source: 'car_ai_membership' | 'partner_delegated' } | { ok: false; code: string } {
   if (params.carAiMembership) {
@@ -116,9 +182,9 @@ export function resolveEffectivePartnerRole(params: {
     }
   }
 
-  const fallbackRole = params.requestedRole ?? 'viewer';
-  if (!params.allowedRoles.includes(fallbackRole)) {
+  const mappedRole = mapExternalRoleToCarAiRole(params.requestedRole, params.partnerSlug);
+  if (!params.allowedRoles.includes(mappedRole)) {
     return { ok: false, code: 'INSUFFICIENT_ROLE' };
   }
-  return { ok: true, role: fallbackRole, source: 'partner_delegated' };
+  return { ok: true, role: mappedRole, source: 'partner_delegated' };
 }

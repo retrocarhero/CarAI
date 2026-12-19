@@ -22,6 +22,7 @@ create table if not exists public.integration_partner_clients (
     'billing:checkout'
   ],
   allowed_redirect_origins text[] not null default '{}',
+  sandbox_redirect_origins text[] not null default '{}',
   webhook_url text,
   webhook_secret_hash text,
   rate_limit_per_hour integer not null default 600 check (rate_limit_per_hour between 10 and 100000),
@@ -35,6 +36,9 @@ create table if not exists public.integration_partner_clients (
 
 create index if not exists idx_integ_partners_status
   on public.integration_partner_clients (status);
+
+alter table public.integration_partner_clients
+  add column if not exists sandbox_redirect_origins text[] not null default '{}';
 
 alter table public.integration_partner_clients enable row level security;
 revoke all on table public.integration_partner_clients from anon, authenticated;

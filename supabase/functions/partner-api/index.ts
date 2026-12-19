@@ -394,6 +394,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
     const actorAuth = await authorizePartnerActor({
       organisation,
+      partnerSlug: partner.slug,
       actor: body.actor,
       allowedRoles: ['owner', 'manager'],
     });
@@ -593,6 +594,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
     const actorAuth = await authorizePartnerActor({
       organisation,
+      partnerSlug: partner.slug,
       actor: body.actor,
       allowedRoles: ['owner', 'manager'],
     });
@@ -601,6 +603,16 @@ Deno.serve(async (req: Request): Promise<Response> => {
     const packageId = (body.packageId ?? '').trim();
     if (!packageId) return fail('packageId is required.', 400, 'PACKAGE_REQUIRED', orgId);
 
+    const { settings, endpoints } = await fetchPricingConfig();
+    const stripeSecret =
+      Deno.env.get('STRIPE_TRADE_SECRET_KEY')?.trim() ||
+      Deno.env.get('STRIPE_SECRET_KEY')?.trim();
+    const isLiveKey = Boolean(
+      stripeSecret && (stripeSecret.startsWith('sk_live_') || stripeSecret.startsWith('rk_live_')),
+    );
+    const envLiveFlag = Deno.env.get('TRADE_LIVE_BILLING_ENABLED')?.trim() === 'true';
+    const isLiveBilling = isLiveKey && settings.live_billing_enabled && envLiveFlag;
+
     const defaultSuccess = `https://carintelligence.co.uk/trade/dashboard?checkout=success&package=${encodeURIComponent(packageId)}`;
     const defaultCancel = `https://carintelligence.co.uk/trade/dashboard?checkout=cancelled`;
 
@@ -608,6 +620,10 @@ Deno.serve(async (req: Request): Promise<Response> => {
       body.successUrl,
       partner.allowed_redirect_origins,
       defaultSuccess,
+      {
+        sandboxRedirectOrigins: partner.sandbox_redirect_origins,
+        isLiveBilling,
+      },
     );
     if (!validSuccess.ok) return fail(validSuccess.error, 400, 'INVALID_REDIRECT_URL', orgId);
 
@@ -615,6 +631,10 @@ Deno.serve(async (req: Request): Promise<Response> => {
       body.cancelUrl,
       partner.allowed_redirect_origins,
       defaultCancel,
+      {
+        sandboxRedirectOrigins: partner.sandbox_redirect_origins,
+        isLiveBilling,
+      },
     );
     if (!validCancel.ok) return fail(validCancel.error, 400, 'INVALID_REDIRECT_URL', orgId);
 
@@ -643,7 +663,6 @@ Deno.serve(async (req: Request): Promise<Response> => {
       );
     }
 
-    const { settings, endpoints } = await fetchPricingConfig();
     const varCost = sumReportVariableCostPence(
       endpoints,
       pkg.report_tier,
@@ -664,15 +683,10 @@ Deno.serve(async (req: Request): Promise<Response> => {
       );
     }
 
-    const stripeSecret =
-      Deno.env.get('STRIPE_TRADE_SECRET_KEY')?.trim() ||
-      Deno.env.get('STRIPE_SECRET_KEY')?.trim();
     if (!stripeSecret) {
       return fail('Stripe billing is not configured.', 503, 'BILLING_UNCONFIGURED', orgId);
     }
 
-    const isLiveKey = stripeSecret.startsWith('sk_live_') || stripeSecret.startsWith('rk_live_');
-    const envLiveFlag = Deno.env.get('TRADE_LIVE_BILLING_ENABLED')?.trim() === 'true';
     if (isLiveKey && (!settings.live_billing_enabled || !envLiveFlag)) {
       return fail(
         'Trade live billing is currently paused (sandbox mode only until founder activates live billing).',
@@ -777,21 +791,42 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
     const actorAuth = await authorizePartnerActor({
       organisation,
+      partnerSlug: partner.slug,
       actor: body.actor,
       allowedRoles: ['owner', 'manager'],
     });
     if (!actorAuth.ok) return fail(actorAuth.message, actorAuth.status, actorAuth.code, orgId);
 
+    const { settings } = await fetchPricingConfig();
+    const stripeSecret =
+      Deno.env.get('STRIPE_TRADE_SECRET_KEY')?.trim() ||
+      Deno.env.get('STRIPE_SECRET_KEY')?.trim();
+    const isLiveKey = Boolean(
+      stripeSecret && (stripeSecret.startsWith('sk_live_') || stripeSecret.startsWith('rk_live_')),
+    );
+    const envLiveFlag = Deno.env.get('TRADE_LIVE_BILLING_ENABLED')?.trim() === 'true';
+    const isLiveBilling = isLiveKey && settings.live_billing_enabled && envLiveFlag;
+
     const validReturn = validatePartnerRedirectUrl(
       body.returnUrl,
       partner.allowed_redirect_origins,
       'https://carintelligence.co.uk/trade/dashboard',
+      {
+        sandboxRedirectOrigins: partner.sandbox_redirect_origins,
+        isLiveBilling,
+      },
     );
     if (!validReturn.ok) return fail(validReturn.error, 400, 'INVALID_REDIRECT_URL', orgId);
 
-    const stripeSecret =
-      Deno.env.get('STRIPE_TRADE_SECRET_KEY')?.trim() ||
-      Deno.env.get('STRIPE_SECRET_KEY')?.trim();
+    if (isLiveKey && (!settings.live_billing_enabled || !envLiveFlag)) {
+      return fail(
+        'Trade live billing is currently paused (sandbox mode only until founder activates live billing).',
+        503,
+        'LIVE_BILLING_PAUSED',
+        orgId,
+      );
+    }
+
     if (!stripeSecret || !organisation.stripe_customer_id) {
       return fail(
         'No Stripe billing customer exists for this dealership yet.',
@@ -881,6 +916,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
     const actorAuth = await authorizePartnerActor({
       organisation,
+      partnerSlug: partner.slug,
       actor: body.actor,
       allowedRoles: ['owner', 'manager', 'buyer'],
     });
@@ -1203,6 +1239,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
     const actorAuth = await authorizePartnerActor({
       organisation,
+      partnerSlug: partner.slug,
       actor: body.actor,
       allowedRoles: ['owner', 'manager', 'buyer'],
     });

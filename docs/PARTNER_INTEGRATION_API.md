@@ -23,8 +23,8 @@ Reusable server-to-server integration API allowing authorised automotive softwar
 | **Hourly rate limiting** | Enforced per partner client via `check_partner_rate_limit` RPC (default `600 req/hr`, configurable per partner). |
 | **Dealership consent / linking** | An approved Car AI dealership `owner` or `manager` generates a single-use, 15-minute `cai_link_...` Connect Token in **Car AI Trade Dashboard → Business Profile → Connected software platforms** (or via `trade-account` `create_integration_token`), then pastes it into DealShield. DealShield exchanges it server-side via `connect_dealer`. Alternatively, a Car AI admin can link an approved dealership via `trade-admin` `admin_link_dealer`. |
 | **Scope enforcement** | Every endpoint checks the intersection of `integration_partner_clients.allowed_scopes` and `integration_dealer_links.granted_scopes`: `dealers:connect`, `catalog:read`, `vehicles:identify`, `reports:read`, `reports:generate`, `billing:checkout`. |
-| **Staff role enforcement** | Pass `actor: { externalUserId, email, name, role }` (`owner \| manager \| buyer \| viewer`). If `actor.email` matches a Car AI `dealer_memberships` record for the linked dealership: (1) **revoked** staff are hard-blocked (`403 STAFF_REVOKED`), and (2) **active** staff use their authoritative Car AI role (cannot self-escalate). Unmatched staff default to `viewer` unless an explicit role is provided and permitted. |
-| **Redirect URL allowlist** | `create_checkout` (`successUrl`, `cancelUrl`) and `create_billing_portal` (`returnUrl`) only accept HTTPS origins listed in `integration_partner_clients.allowed_redirect_origins` (or fall back to `https://carintelligence.co.uk/trade/dashboard`). |
+| **Staff role enforcement** | Pass `actor: { externalUserId, email, name, role }` (or `externalRole`). If `actor.email` matches a Car AI `dealer_memberships` record for the linked dealership: (1) **revoked** staff are hard-blocked (`403 STAFF_REVOKED`), and (2) **active** staff use their authoritative Car AI role (cannot self-escalate). For DealShield delegated staff without a Car AI membership, roles map with least privilege: `owner` → `owner`, `admin` → `manager` (billing/disconnect/reports), `manager` → `buyer` (reports only — **cannot purchase credits or disconnect**), `sales` / `inspector` → `viewer` (**read-only** — cannot spend or purchase credits unless explicitly promoted in Car AI). |
+| **Redirect URL allowlist** | Two strictly separated allowlists: `allowed_redirect_origins` accepts **verified production HTTPS origins only** (never loopback/HTTP), while `sandbox_redirect_origins` (e.g. `http://127.0.0.1:3000`) is **only** consulted when live trade billing is disabled (`sandbox` mode) and rejected automatically once live billing is active. Omitting redirect URLs falls back safely to `https://carintelligence.co.uk/trade/dashboard`. |
 
 ---
 
@@ -350,12 +350,36 @@ Every report response includes a `licensing` block derived from Car AI's per-org
 
 ---
 
-## 9. Dependencies Before Implementing the DealShield Side
+## 9. Verified DealShield Integration Requirements
 
-1. **Apply Car AI SQL migration:** Run `supabase/migrations/20261219000000_partner_integration_api.sql` in Supabase SQL Editor (`wlasaanktgsnwaxesbqj`).
-2. **Deploy updated Car AI Edge Functions:** Run `npm run supabase:deploy:trade` (deploys `partner-api`, `trade-report`, `trade-account`, `trade-admin`, `vehicle-lookup`, `vehicle-quick-checks`, and existing trade functions).
-3. **Provision the `dealshield` partner client:** Call `trade-admin` `create_partner_client` with `slug: "dealshield"`, `name: "DealShield"`, and DealShield's exact HTTPS `allowedRedirectOrigins` (plus `http://localhost:<port>` for local dev). Store the returned `cai_pk_...` secret exclusively in DealShield's backend/Edge Function environment (`CAR_AI_PARTNER_API_KEY`).
-4. **Supplier & billing readiness (unchanged by this phase):**
-   - Trade live billing remains **paused** (`TRADE_LIVE_BILLING_ENABLED` unset / sandbox mode) and pricing remains unchanged.
-   - One Auto API remains on sandbox until prepaid PAYG credit is topped up and `ONE_AUTO_API_BASE_URL` is switched to production.
-   - Confirm One Auto / Experian / SalvageGuide / Brego commercial redistribution & retention terms before enabling `download_enabled`, `share_enabled`, or `reuse_enabled` for partner-embedded reports.
+- **DealShield Repository:** `https://github.com/retrocarhero/dealshield` (Next.js App Router, TypeScript, React)
+- **DealShield Supabase Project:** `ptipnsbfvflixhgpyqis` (schemas: `dealshield` & `dealshield_private`, completely separate from Car AI's `wlasaanktgsnwaxesbqj`)
+- **Identifier Mapping:**
+  - `externalDealerId` = DealShield organisation UUID (required on every request; since DealShield users may belong to multiple organisations, DealShield's server route must always resolve and verify the user's active authorised organisation membership before calling Car AI)
+  - `externalVehicleId` = DealShield vehicle UUID
+  - `actor.externalUserId` = DealShield user UUID (`actor.email` + `actor.role` from the active DealShield organisation membership)
+- **DealShield Role → Car AI Permission Matrix:**
+
+| DealShield Role | Delegated Car AI Role | Free Vehicle ID & Read Reports | Generate / Associate Paid Report | Buy Credits (`create_checkout`) / Billing Portal / Disconnect |
+| --- | --- | :---: | :---: | :---: |
+| `owner` | `owner` | Yes | Yes | Yes |
+| `admin` | `manager` | Yes | Yes | Yes |
+| `manager` | `buyer` | Yes | Yes | **No** (blocked — prevents unauthorised credit purchases) |
+| `sales` | `viewer` | Yes | **No** (unless granted `buyer` in Car AI) | **No** |
+| `inspector` | `viewer` | Yes | **No** (unless granted `buyer` in Car AI) | **No** |
+
+*(If the user's email matches a Car AI `dealer_memberships` row for the linked dealership, Car AI's status/role always takes precedence—revoked staff are hard-blocked with `403 STAFF_REVOKED`, and a Car AI `viewer` cannot escalate via DealShield.)*
+
+- **Redirect Allowlist Policy:**
+  - `allowed_redirect_origins`: `[]` (empty until a verified production DealShield HTTPS origin exists — never invent one or add HTTP origins here).
+  - `sandbox_redirect_origins`: `["http://127.0.0.1:3000"]` (active only while trade live billing is disabled; automatically rejected if live billing is enabled).
+  - DealShield Next.js server-side env vars required (never `NEXT_PUBLIC_`):
+    - `CAR_AI_PARTNER_API_URL=https://wlasaanktgsnwaxesbqj.supabase.co/functions/v1/partner-api`
+    - `CAR_AI_PARTNER_API_KEY=<stored securely in DealShield server env / secret manager — never committed>`
+- **Recommended DealShield Storage Schema (`dealshield` / `dealshield_private`):**
+  - Store connection status per organisation UUID (`car_ai_connected`, `car_ai_organisation_id`, `car_ai_connected_at` — never store `cai_link_...` tokens after exchange).
+  - Store lightweight report references per vehicle UUID (`car_ai_report_id`, `vrm`, `status`, `created_at`, `completed_at`, `idempotency_key`) and fetch full report content on demand from `GET /v1/reports/{reportId}` while supplier caching/redistribution licensing flags remain `false`.
+- **Supplier & Billing Readiness:**
+  - Trade live billing remains **disabled** (`TRADE_LIVE_BILLING_ENABLED=false` and `trade_pricing_settings.live_billing_enabled=false`) without affecting consumer Stripe checkout (`billing-checkout`).
+  - One Auto API remains on sandbox (`https://sandbox.oneautoapi.com`) until prepaid PAYG credit is topped up and approved for production.
+  - Confirm One Auto / Experian / SalvageGuide / Brego commercial redistribution & retention terms before enabling `download_enabled`, `share_enabled`, or `reuse_enabled`.

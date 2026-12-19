@@ -11,6 +11,12 @@ export type PartnerScope =
 
 export type PartnerStaffRole = 'owner' | 'manager' | 'buyer' | 'viewer';
 
+export type ExternalActorRoleInput =
+  | PartnerStaffRole
+  | 'admin'
+  | 'sales'
+  | 'inspector';
+
 export interface PartnerClientRow {
   id: string;
   slug: string;
@@ -19,6 +25,7 @@ export interface PartnerClientRow {
   api_key_prefix: string;
   allowed_scopes: string[];
   allowed_redirect_origins: string[];
+  sandbox_redirect_origins: string[];
   webhook_url: string | null;
   rate_limit_per_hour: number;
   contact_email: string | null;
@@ -43,7 +50,38 @@ export interface ExternalActorInput {
   externalUserId?: string;
   email?: string;
   name?: string;
-  role?: PartnerStaffRole;
+  role?: ExternalActorRoleInput;
+  externalRole?: ExternalActorRoleInput;
+}
+
+/**
+ * Least-privilege mapping from external partner staff roles to Car AI trade roles.
+ *
+ * DealShield roles (`owner`, `admin`, `manager`, `sales`, `inspector`):
+ * - `owner`     -> `owner`   (billing checkout/portal, disconnect, reports, read)
+ * - `admin`     -> `manager` (billing checkout/portal, disconnect, reports, read)
+ * - `manager`   -> `buyer`   (generate/associate/read reports — NO credit purchases or disconnect)
+ * - `sales`     -> `viewer`  (read-only — NO credit spend or purchases unless granted in Car AI)
+ * - `inspector` -> `viewer`  (read-only — NO credit spend or purchases unless granted in Car AI)
+ */
+export function mapExternalRoleToCarAiRole(
+  rawRole: string | undefined,
+  partnerSlug?: string,
+): PartnerStaffRole {
+  const r = (rawRole ?? '').trim().toLowerCase();
+  const isDealShield = (partnerSlug ?? '').trim().toLowerCase() === 'dealshield';
+
+  if (r === 'owner') return 'owner';
+  if (r === 'admin') return 'manager';
+  if (r === 'manager') return isDealShield ? 'buyer' : 'manager';
+  if (r === 'buyer') return 'buyer';
+  if (r === 'sales' || r === 'inspector' || r === 'viewer') return 'viewer';
+  return 'viewer';
+}
+
+export function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '[::1]';
 }
 
 export interface ResolvedPartnerActor {
@@ -104,6 +142,10 @@ export function validatePartnerRedirectUrl(
   rawUrl: string | undefined,
   allowedOrigins: string[],
   fallbackUrl: string,
+  options?: {
+    sandboxRedirectOrigins?: string[];
+    isLiveBilling?: boolean;
+  },
 ): { ok: true; url: string } | { ok: false; error: string } {
   const trimmed = (rawUrl ?? '').trim();
   if (!trimmed) return { ok: true, url: fallbackUrl };
@@ -115,15 +157,53 @@ export function validatePartnerRedirectUrl(
     return { ok: false, error: 'Redirect URL is not a valid URL.' };
   }
 
-  const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
-  if (parsed.protocol !== 'https:' && !(isLocal && parsed.protocol === 'http:')) {
-    return { ok: false, error: 'Redirect URL must use HTTPS.' };
+  const isLoopback = isLoopbackHostname(parsed.hostname);
+  const isLiveBilling = Boolean(options?.isLiveBilling);
+
+  // Controlled loopback development redirects are ONLY permitted in sandbox mode
+  // and ONLY when explicitly listed in sandbox_redirect_origins.
+  if (isLoopback) {
+    if (isLiveBilling) {
+      return {
+        ok: false,
+        error: 'Loopback redirect URLs are prohibited when live billing is enabled.',
+      };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { ok: false, error: 'Loopback redirect URL must use HTTP or HTTPS.' };
+    }
+    const allowedSandbox = (options?.sandboxRedirectOrigins ?? [])
+      .map((o) => {
+        try {
+          const u = new URL(o);
+          return isLoopbackHostname(u.hostname) ? u.origin.toLowerCase() : '';
+        } catch {
+          return '';
+        }
+      })
+      .filter(Boolean);
+
+    if (!allowedSandbox.includes(parsed.origin.toLowerCase())) {
+      return {
+        ok: false,
+        error: `Loopback origin "${parsed.origin}" is not in this partner's sandbox_redirect_origins.`,
+      };
+    }
+    return { ok: true, url: parsed.toString() };
+  }
+
+  // Non-loopback production origins MUST be strictly HTTPS and explicitly allowlisted.
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Production redirect URL must use HTTPS.' };
   }
 
   const normalisedAllowed = allowedOrigins
     .map((o) => {
       try {
-        return new URL(o).origin.toLowerCase();
+        const u = new URL(o);
+        return u.protocol === 'https:' && !isLoopbackHostname(u.hostname)
+          ? u.origin.toLowerCase()
+          : '';
       } catch {
         return '';
       }
@@ -134,7 +214,7 @@ export function validatePartnerRedirectUrl(
     return {
       ok: false,
       error:
-        'Custom redirect URLs are not enabled for this partner client. Register allowed_redirect_origins with Car AI first.',
+        'Production redirect URLs are not configured for this partner client yet. Register verified HTTPS allowed_redirect_origins with Car AI first.',
     };
   }
 
@@ -182,7 +262,7 @@ export async function authenticatePartnerClient(
   };
 
   const res = await fetch(
-    `${cfg.supabaseUrl}/rest/v1/integration_partner_clients?api_key_hash=eq.${encodeURIComponent(hash)}&select=id,slug,name,status,api_key_prefix,allowed_scopes,allowed_redirect_origins,webhook_url,rate_limit_per_hour,contact_email,last_used_at&limit=1`,
+    `${cfg.supabaseUrl}/rest/v1/integration_partner_clients?api_key_hash=eq.${encodeURIComponent(hash)}&select=id,slug,name,status,api_key_prefix,allowed_scopes,allowed_redirect_origins,sandbox_redirect_origins,webhook_url,rate_limit_per_hour,contact_email,last_used_at&limit=1`,
     { headers },
   );
 
@@ -348,6 +428,7 @@ export async function resolveLinkedApprovedDealer(
  */
 export async function authorizePartnerActor(params: {
   organisation: DealerOrgRow;
+  partnerSlug?: string;
   actor?: ExternalActorInput | null;
   allowedRoles: PartnerStaffRole[];
 }): Promise<ResolvedPartnerActor | { ok: false; status: number; code: string; message: string }> {
@@ -355,10 +436,10 @@ export async function authorizePartnerActor(params: {
   const externalUserId = actor.externalUserId?.trim().slice(0, 120) || null;
   const email = actor.email?.trim().toLowerCase().slice(0, 200) || null;
   const name = actor.name?.trim().slice(0, 120) || null;
-  const requestedRole: PartnerStaffRole =
-    actor.role && ['owner', 'manager', 'buyer', 'viewer'].includes(actor.role)
-      ? actor.role
-      : 'viewer';
+  const requestedRole: PartnerStaffRole = mapExternalRoleToCarAiRole(
+    actor.externalRole ?? actor.role,
+    params.partnerSlug,
+  );
 
   const cfg = getSupabaseServerConfig();
   if (cfg?.serviceKey && email) {
