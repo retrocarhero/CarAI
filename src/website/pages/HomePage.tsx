@@ -231,7 +231,7 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
                       className="h-full w-full object-cover"
                     />
                     <img
-                      src="/images/m3-inspection-bay-damaged.jpg"
+                      src="/images/m3-inspection-bay-damaged.jpg?v=2"
                       alt="Illustrative rollover reveal showing the same Silverstone Blue BMW M3 Competition with front-end collision damage"
                       aria-hidden={!revealDamage}
                       className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-500 ease-out ${
