@@ -101,6 +101,7 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
   const { navigate } = useRouter();
   const [previewTab, setPreviewTab] = useState<PreviewTab>('provenance');
   const [openFaq, setOpenFaq] = useState<number | null>(0);
+  const [revealDamage, setRevealDamage] = useState(false);
 
   const structuredData = useMemo(
     () => [
@@ -211,31 +212,88 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
               </div>
             </div>
 
-            {/* Right: Crisp White-Framed Product Collage */}
+            {/* Right: Crisp White-Framed Product Collage with Rollover Damage Reveal */}
             <div className="relative lg:col-span-6">
-              <div className="relative overflow-hidden rounded-3xl border border-white/25 bg-white p-2.5 shadow-[0_28px_70px_rgba(7,17,32,0.32)]">
-                <Link
-                  to="/sample-report"
-                  aria-label="Open full illustrative sample report for 2017 BMW M3 Competition YN67 KXF"
-                  className="block overflow-hidden rounded-2xl bg-slate-100"
-                >
-                  <img
-                    src="/images/m3-inspection-bay.jpg"
-                    alt="2017 Silverstone Blue BMW M3 Competition (F80) with UK registration YN67 KXF inside a bright daylight vehicle inspection bay"
-                    className="aspect-[16/11] w-full object-cover transition-transform duration-300 hover:scale-[1.015]"
-                  />
-                </Link>
+              <div
+                onMouseEnter={() => setRevealDamage(true)}
+                onMouseLeave={() => setRevealDamage(false)}
+                className="group relative overflow-hidden rounded-3xl border border-white/25 bg-white p-2.5 shadow-[0_28px_70px_rgba(7,17,32,0.32)]"
+              >
+                <div className="relative aspect-[16/11] w-full overflow-hidden rounded-2xl bg-slate-100">
+                  <Link
+                    to="/sample-report"
+                    aria-label="Open full illustrative sample report for 2017 BMW M3 Competition YN67 KXF"
+                    className="block h-full w-full"
+                  >
+                    <img
+                      src="/images/m3-inspection-bay.jpg"
+                      alt="2017 Silverstone Blue BMW M3 Competition (F80) with UK registration YN67 KXF inside a bright daylight vehicle inspection bay"
+                      className="h-full w-full object-cover"
+                    />
+                    <img
+                      src="/images/m3-inspection-bay-damaged.jpg"
+                      alt="Illustrative rollover reveal showing the same Silverstone Blue BMW M3 Competition with front-end collision damage"
+                      aria-hidden={!revealDamage}
+                      className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-500 ease-out ${
+                        revealDamage ? 'opacity-100' : 'opacity-0'
+                      }`}
+                    />
+                  </Link>
+
+                  {/* Subtle rollover hint / mobile toggle */}
+                  <button
+                    type="button"
+                    onClick={() => setRevealDamage((v) => !v)}
+                    className={`absolute bottom-3 right-3 z-10 inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-bold shadow-md backdrop-blur-md transition-colors ${
+                      revealDamage
+                        ? 'bg-rose-600/95 text-white'
+                        : 'bg-slate-950/70 text-white hover:bg-slate-950/85'
+                    }`}
+                  >
+                    <AlertTriangle className="h-3 w-3 shrink-0" />
+                    <span className="hidden sm:inline">
+                      {revealDamage
+                        ? 'Illustrative salvage reveal'
+                        : 'Hover to reveal hidden history'}
+                    </span>
+                    <span className="sm:hidden">
+                      {revealDamage ? 'Show clean car' : 'Tap to reveal hidden damage'}
+                    </span>
+                  </button>
+                </div>
 
                 {/* Floating UI preview cards (clearly illustrative) */}
-                <div className="animate-float-slow pointer-events-none absolute left-5 top-5 hidden items-center gap-2.5 rounded-2xl border border-slate-100 bg-white/95 px-3.5 py-2.5 shadow-lg backdrop-blur-md sm:flex">
-                  <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700">
-                    <ShieldCheck className="h-4 w-4" />
+                <div
+                  className={`animate-float-slow pointer-events-none absolute left-5 top-5 hidden items-center gap-2.5 rounded-2xl border px-3.5 py-2.5 shadow-lg backdrop-blur-md transition-colors duration-300 sm:flex ${
+                    revealDamage
+                      ? 'border-rose-200 bg-rose-50/95'
+                      : 'border-slate-100 bg-white/95'
+                  }`}
+                >
+                  <span
+                    className={`flex h-8 w-8 items-center justify-center rounded-xl transition-colors duration-300 ${
+                      revealDamage
+                        ? 'bg-rose-100 text-rose-700'
+                        : 'bg-emerald-100 text-emerald-700'
+                    }`}
+                  >
+                    {revealDamage ? (
+                      <AlertTriangle className="h-4 w-4" />
+                    ) : (
+                      <ShieldCheck className="h-4 w-4" />
+                    )}
                   </span>
                   <div>
-                    <p className="text-[10px] font-bold uppercase tracking-wide text-slate-400">
-                      Experian · Sample
+                    <p
+                      className={`text-[10px] font-bold uppercase tracking-wide ${
+                        revealDamage ? 'text-rose-600' : 'text-slate-400'
+                      }`}
+                    >
+                      {revealDamage ? 'SalvageGuide · Illustrative' : 'Experian · Sample'}
                     </p>
-                    <p className="text-xs font-extrabold text-slate-900">No issues recorded</p>
+                    <p className="text-xs font-extrabold text-slate-900">
+                      {revealDamage ? 'Spot hidden crash damage' : 'No issues recorded'}
+                    </p>
                   </div>
                 </div>
 
