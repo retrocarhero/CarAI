@@ -110,7 +110,7 @@ export const ProvenanceCard: FC<ProvenanceCardProps> = ({
           {prov && !hasCritical && (
             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-bold text-emerald-700 ring-1 ring-emerald-200">
               <CheckCircle2 className="h-3 w-3" />
-              All Clear
+              No issues recorded
             </span>
           )}
           {prov && hasCritical && (

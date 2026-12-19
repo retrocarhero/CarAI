@@ -229,7 +229,7 @@ const MOCK_BUNDLES: Record<string, MockVehicleBundle> = {
         snippet:
           'Finished in Silverstone II Metallic over Black Merino leather. Registration YN67KXF accompanied by full BMW & specialist history, M Performance carbon splitter, and recent Michelin PS4S tyres. Hammer price £34,750.',
         publishedDate: '2026-09-29',
-        category: 'Salvage / Auction',
+        category: 'Retail / Enthusiast Auction',
         relevanceScore: 0.98,
         queryBucket: 'auctions_salvage',
       },
@@ -475,7 +475,7 @@ const MOCK_BUNDLES: Record<string, MockVehicleBundle> = {
         snippet:
           'Category S Structural Damage — Primary Damage: Front End / Offside Quarter. Odometer: 87,940 mi (Actual). VRM BD15 VTR located at Copart Wolverhampton yard. Run & Drive: No.',
         publishedDate: '2025-01-14',
-        category: 'Salvage / Auction',
+        category: 'Salvage Auction',
         relevanceScore: 0.99,
         queryBucket: 'auctions_salvage',
       },
@@ -943,20 +943,39 @@ export function getMockVehicleOsint(
         verdict_headline: `Solid ${bundle.dvla.yearOfManufacture} ${make} ${model} candidate — verify high-cost powertrain and MOT items before committing.`,
         mileage_and_service_status: `Recorded odometer at ${(bundle.dvsa.motTests[0]?.odometerValue ?? 45000).toLocaleString()} miles places this ${bundle.dvla.engineCapacity ?? ''}cc ${fuel.toLowerCase()} right in a key UK major-service window.`,
         mot_pattern_analysis: `Reviewed ${bundle.dvsa.motTests.length} DVSA MOT tests — inspect any repeated suspension, brake, or underside advisories carefully on a ramp.`,
-        known_model_faults: [
-          {
-            component: 'Timing / Valvetrain Assembly',
-            symptom_to_check: 'Metallic rattle on first 3 seconds of cold start or oil pressure warning.',
-            severity: 'High',
-            est_uk_repair_cost_gbp: '£950 – £1,800',
-          },
-          {
-            component: 'Suspension Bushes & Subframe Mounts',
-            symptom_to_check: 'Clunking over speed bumps and uneven inner tyre shoulder wear.',
-            severity: 'Medium',
-            est_uk_repair_cost_gbp: '£320 – £680',
-          },
-        ],
+        known_model_faults:
+          clean === 'YN67KXF'
+            ? [
+                {
+                  component: 'S55 Crank Hub / Timing Drive',
+                  symptom_to_check:
+                    'Spinning crank hub can cause valve timing loss under hard shifts — verify invoice for preventative 4-pin capture plate or single-piece hub.',
+                  severity: 'High',
+                  est_uk_repair_cost_gbp: '£1,800 – £2,600',
+                },
+                {
+                  component: 'Chargecooler Core & Rear Subframe Bushes',
+                  symptom_to_check:
+                    'Coolant weeping from top-mount chargecooler core and rear-axle clunking under load.',
+                  severity: 'Medium',
+                  est_uk_repair_cost_gbp: '£480 – £920',
+                },
+              ]
+            : [
+                {
+                  component: 'Timing / Valvetrain Assembly',
+                  symptom_to_check:
+                    'Metallic rattle on first 3 seconds of cold start or oil pressure warning.',
+                  severity: 'High',
+                  est_uk_repair_cost_gbp: '£950 – £1,800',
+                },
+                {
+                  component: 'Suspension Bushes & Subframe Mounts',
+                  symptom_to_check: 'Clunking over speed bumps and uneven inner tyre shoulder wear.',
+                  severity: 'Medium',
+                  est_uk_repair_cost_gbp: '£320 – £680',
+                },
+              ],
         physical_inspection_checklist: {
           cold_start_and_engine: [
             'Insist on a stone-cold start and listen for top-end rattle or misfire.',
@@ -992,10 +1011,23 @@ export function getMockVehicleOsint(
     const priceMatch = `${mention.title} ${mention.snippet}`.match(/£[\d,]+/);
     const milesMatch = `${mention.title} ${mention.snippet}`.match(/\b[\d,]+k?\s?(?:miles|mi)\b/i);
 
-    if (mention.category === 'For Sale Listing' || mention.category === 'Salvage / Auction') {
+    if (
+      mention.category === 'For Sale Listing' ||
+      mention.category === 'Salvage Auction' ||
+      mention.category === 'Retail / Enthusiast Auction' ||
+      mention.category === 'Salvage / Auction'
+    ) {
       const isSalvage =
-        mention.category === 'Salvage / Auction' ||
-        /copart|salvage|cat\s?[scdn]/i.test(`${mention.domain} ${mention.snippet}`);
+        mention.category === 'Salvage Auction' ||
+        /copart|synetiq|iaai|salvage|cat\s?[scdn]\b/i.test(
+          `${mention.domain} ${mention.title} ${mention.snippet}`,
+        );
+      const isEnthusiastAuction =
+        !isSalvage &&
+        (mention.category === 'Retail / Enthusiast Auction' ||
+          /collectingcars|carandclassic|bonhams|rmsothebys|historics|mathewsons|manorparkclassics/i.test(
+            mention.domain,
+          ));
       const isSold = /sold|ended|hammer\s+price/i.test(`${mention.title} ${mention.snippet}`);
       adverts.push({
         id: mention.id,
@@ -1004,7 +1036,13 @@ export function getMockVehicleOsint(
         url: mention.url,
         price: priceMatch?.[0],
         mileage: milesMatch?.[0],
-        status: isSalvage ? 'Salvage / Auction' : isSold ? 'Historical / Sold' : 'For Sale',
+        status: isSalvage
+          ? 'Salvage Auction'
+          : isEnthusiastAuction
+            ? 'Enthusiast / Retail Auction'
+            : isSold
+              ? 'Historical / Sold'
+              : 'For Sale',
         snippet: mention.snippet,
         publishedDate: mention.publishedDate,
         imageUrl: matchedPhoto?.imageUrl,

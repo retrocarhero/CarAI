@@ -133,6 +133,8 @@ interface GeminiStructuredOrganic {
 
 const VALID_CATEGORIES = new Set<OsintCategory>([
   'Forum Mention',
+  'Salvage Auction',
+  'Retail / Enthusiast Auction',
   'Salvage / Auction',
   'For Sale Listing',
   'Spotted / Social',
@@ -142,6 +144,8 @@ const VALID_CATEGORIES = new Set<OsintCategory>([
 const VALID_ADVERT_STATUSES = new Set<OsintAdvertStatus>([
   'For Sale',
   'Historical / Sold',
+  'Enthusiast / Retail Auction',
+  'Salvage Auction',
   'Salvage / Auction',
 ]);
 
@@ -375,18 +379,21 @@ function extractVinFromText(text: string): string | undefined {
   return undefined;
 }
 
+const TRUE_SALVAGE_RE =
+  /(copart|synetiq|iaai|hills-motors|asm-autos|hbc\.co\.uk|salvage|cat\s?[scdn]\b|category\s?[scdn]\b|write[\s-]?off)/;
+const RETAIL_AUCTION_RE =
+  /(collectingcars|carandclassic|manorparkclassics|theclassicvaluer|classic\.com|historics|mathewsons|bonhams|rmsothebys|iconicauctioneers|silverstoneauctions|brightwells|hammer\s+price|\bauction\b|lot\s?#?\d+)/;
+
 function inferAdvertStatus(text: string, url: string, isSalvage: boolean): OsintAdvertStatus {
   const combined = `${text} ${url}`.toLowerCase();
-  if (
-    isSalvage ||
-    /(copart|synetiq|iaai|salvage|cat\s?[scdn]\b|category\s?[scdn]\b|write[\s-]?off|lot\s?#?\d+|auction|estimate)/.test(
-      combined,
-    )
-  ) {
-    return 'Salvage / Auction';
+  if (isSalvage || TRUE_SALVAGE_RE.test(combined)) {
+    return 'Salvage Auction';
+  }
+  if (RETAIL_AUCTION_RE.test(combined)) {
+    return 'Enthusiast / Retail Auction';
   }
   if (
-    /(sold\s+for|hammer\s+price|listing\s+ended|auction\s+ended|previously\s+sold|\bsold\b|archive|no\s+longer\s+available)/.test(
+    /(sold\s+for|listing\s+ended|auction\s+ended|previously\s+sold|\bsold\b|archive|no\s+longer\s+available)/.test(
       combined,
     )
   ) {
@@ -397,12 +404,11 @@ function inferAdvertStatus(text: string, url: string, isSalvage: boolean): Osint
 
 function heuristicCategory(candidate: RawOrganicCandidate): OsintCategory {
   const haystack = `${candidate.domain} ${candidate.url} ${candidate.title} ${candidate.snippet}`.toLowerCase();
-  if (
-    /(copart|iaai|synetiq|salvage|auction|collectingcars|carandclassic|manorparkclassics|theclassicvaluer|classic\.com|historics|mathewsons|cat\s?[scdn]\b)/.test(
-      haystack,
-    )
-  ) {
-    return 'Salvage / Auction';
+  if (TRUE_SALVAGE_RE.test(haystack)) {
+    return 'Salvage Auction';
+  }
+  if (RETAIL_AUCTION_RE.test(haystack)) {
+    return 'Retail / Enthusiast Auction';
   }
   if (
     candidate.isSalesDomain ||
@@ -1231,7 +1237,12 @@ ${JSON.stringify(visionHighlights)}`;
             mileage: { type: 'STRING' },
             status: {
               type: 'STRING',
-              enum: ['For Sale', 'Historical / Sold', 'Salvage / Auction'],
+              enum: [
+                'For Sale',
+                'Historical / Sold',
+                'Enthusiast / Retail Auction',
+                'Salvage Auction',
+              ],
             },
             relevanceScore: { type: 'NUMBER' },
           },
@@ -1249,7 +1260,8 @@ ${JSON.stringify(visionHighlights)}`;
               type: 'STRING',
               enum: [
                 'Forum Mention',
-                'Salvage / Auction',
+                'Salvage Auction',
+                'Retail / Enthusiast Auction',
                 'For Sale Listing',
                 'Spotted / Social',
                 'News / Registry',
@@ -2108,9 +2120,19 @@ Deno.serve(async (req: Request): Promise<Response> => {
         domain: extractDomain(adv.url),
         snippet: adv.snippet,
         publishedDate: adv.publishedDate,
-        category: adv.status === 'Salvage / Auction' ? 'Salvage / Auction' : 'For Sale Listing',
+        category:
+          adv.status === 'Salvage Auction' || adv.status === 'Salvage / Auction'
+            ? 'Salvage Auction'
+            : adv.status === 'Enthusiast / Retail Auction'
+              ? 'Retail / Enthusiast Auction'
+              : 'For Sale Listing',
         relevanceScore: adv.relevanceScore,
-        queryBucket: adv.status === 'Salvage / Auction' ? 'auctions_salvage' : 'sales_adverts',
+        queryBucket:
+          adv.status === 'Salvage Auction' ||
+          adv.status === 'Salvage / Auction' ||
+          adv.status === 'Enthusiast / Retail Auction'
+            ? 'auctions_salvage'
+            : 'sales_adverts',
         imageUrl: adv.imageUrl,
         thumbnailUrl: adv.thumbnailUrl,
         sourceNote: adv.sourceNote,

@@ -416,7 +416,10 @@ export function buildVehicleTimelineEvents(item: ScanBatchItem): TimelineEvent[]
       dateIso: parsed.iso,
       displayDate: parsed.display,
       category: 'sales',
-      severity: adv.status === 'Salvage / Auction' ? 'critical' : 'neutral',
+      severity:
+        adv.status === 'Salvage Auction' || adv.status === 'Salvage / Auction'
+          ? 'critical'
+          : 'neutral',
       title: adv.title,
       subtitle: [adv.platform, adv.lotNumber ? `Lot ${adv.lotNumber}` : null]
         .filter(Boolean)

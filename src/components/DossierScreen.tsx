@@ -86,6 +86,8 @@ type SightingFilter = 'All' | 'Forums' | 'Spotted / Social' | 'News & Other';
 const ADVERT_STATUS_STYLES: Record<OsintAdvertStatus, string> = {
   'For Sale': 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200',
   'Historical / Sold': 'bg-slate-100 text-slate-700 ring-1 ring-slate-200',
+  'Enthusiast / Retail Auction': 'bg-sky-50 text-sky-800 ring-1 ring-sky-200',
+  'Salvage Auction': 'bg-rose-50 text-rose-700 ring-1 ring-rose-200',
   'Salvage / Auction': 'bg-rose-50 text-rose-700 ring-1 ring-rose-200',
 };
 
@@ -322,6 +324,8 @@ function matchesSightingFilter(category: OsintCategory, filter: SightingFilter):
   if (filter === 'Spotted / Social') return category === 'Spotted / Social';
   return (
     category === 'News / Registry' ||
+    category === 'Salvage Auction' ||
+    category === 'Retail / Enthusiast Auction' ||
     category === 'Salvage / Auction' ||
     category === 'For Sale Listing'
   );
@@ -337,6 +341,8 @@ const DEFECT_BADGE_STYLES: Record<MotDefectType, string> = {
 };
 
 const CATEGORY_BADGE_STYLES: Record<OsintCategory, string> = {
+  'Salvage Auction': 'bg-rose-50 text-rose-700 ring-1 ring-rose-200',
+  'Retail / Enthusiast Auction': 'bg-sky-50 text-sky-800 ring-1 ring-sky-200',
   'Salvage / Auction': 'bg-rose-50 text-rose-700 ring-1 ring-rose-200',
   'Forum Mention': 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200',
   'For Sale Listing': 'bg-amber-50 text-amber-800 ring-1 ring-amber-200',
@@ -405,14 +411,24 @@ export const DossierScreen: FC<DossierScreenProps> = ({
     if (!osint) return [];
     if (Array.isArray(osint.adverts)) return osint.adverts;
     return (osint.mentions ?? [])
-      .filter((m) => m.category === 'For Sale Listing' || m.category === 'Salvage / Auction')
+      .filter(
+        (m) =>
+          m.category === 'For Sale Listing' ||
+          m.category === 'Salvage Auction' ||
+          m.category === 'Retail / Enthusiast Auction' ||
+          m.category === 'Salvage / Auction',
+      )
       .map((m) => ({
         id: m.id,
         title: m.title,
         platform: m.domain,
         url: m.url,
         status:
-          m.category === 'Salvage / Auction' ? 'Salvage / Auction' : 'For Sale',
+          m.category === 'Salvage Auction' || m.category === 'Salvage / Auction'
+            ? 'Salvage Auction'
+            : m.category === 'Retail / Enthusiast Auction'
+              ? 'Enthusiast / Retail Auction'
+              : 'For Sale',
         snippet: m.snippet,
         publishedDate: m.publishedDate,
         imageUrl: m.imageUrl,
@@ -427,7 +443,13 @@ export const DossierScreen: FC<DossierScreenProps> = ({
     if (!osint) return [];
     if (Array.isArray(osint.sightings)) return osint.sightings;
     return (osint.mentions ?? [])
-      .filter((m) => m.category !== 'For Sale Listing' && m.category !== 'Salvage / Auction')
+      .filter(
+        (m) =>
+          m.category !== 'For Sale Listing' &&
+          m.category !== 'Salvage Auction' &&
+          m.category !== 'Retail / Enthusiast Auction' &&
+          m.category !== 'Salvage / Auction',
+      )
       .map((m) => ({
         id: m.id,
         title: m.title,

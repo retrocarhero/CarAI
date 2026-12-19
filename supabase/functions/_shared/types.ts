@@ -135,6 +135,8 @@ export interface VehicleLookupBatchResponse {
 /** Stage C: Deep Web & Photo OSINT */
 export type OsintCategory =
   | 'Forum Mention'
+  | 'Salvage Auction'
+  | 'Retail / Enthusiast Auction'
   | 'Salvage / Auction'
   | 'For Sale Listing'
   | 'Spotted / Social'
@@ -143,6 +145,8 @@ export type OsintCategory =
 export type OsintAdvertStatus =
   | 'For Sale'
   | 'Historical / Sold'
+  | 'Enthusiast / Retail Auction'
+  | 'Salvage Auction'
   | 'Salvage / Auction';
 
 export type OsintQueryBucket =
