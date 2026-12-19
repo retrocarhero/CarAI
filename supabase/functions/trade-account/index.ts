@@ -76,6 +76,37 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const { organisation, role } = ctx;
   const orgId = organisation.id;
 
+  // Auto-promote newly verified dealer email on first dashboard visit after clicking email link
+  if (
+    organisation.verification_status === 'unverified' &&
+    Boolean(auth.user.email) &&
+    auth.user.email!.toLowerCase() === organisation.business_email.toLowerCase()
+  ) {
+    const confirmedNow = await fetchAuthUserEmailConfirmed(req);
+    if (confirmedNow) {
+      await fetch(`${cfg.supabaseUrl}/rest/v1/dealer_organisations?id=eq.${encodeURIComponent(orgId)}`, {
+        method: 'PATCH',
+        headers: { ...headers, Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          applicant_email_verified: true,
+          verification_status: 'pending_review',
+          updated_at: new Date().toISOString(),
+        }),
+      }).catch(() => {});
+      organisation.applicant_email_verified = true;
+      organisation.verification_status = 'pending_review';
+      await appendDealerAuditLog({
+        organisationId: orgId,
+        actorUserId: auth.user.id,
+        actorEmail: auth.user.email,
+        action: 'email_verified',
+        previousStatus: 'unverified',
+        newStatus: 'pending_review',
+        reason: 'Applicant verified matching business email via sign-up confirmation link.',
+      });
+    }
+  }
+
   if (action === 'confirm_email') {
     const confirmed = await fetchAuthUserEmailConfirmed(req);
     const matches =

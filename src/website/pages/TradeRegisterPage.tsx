@@ -1,15 +1,20 @@
-import { useState, type FC, type FormEvent } from 'react';
+import { useEffect, useState, type FC, type FormEvent } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
   Building2,
   CheckCircle2,
+  Eye,
+  EyeOff,
   Info,
   Loader2,
+  Lock,
+  MailCheck,
   Search,
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
+import { supabase } from '../../lib/supabaseClient';
 import { invokeTradeFunction, type BusinessStructure } from '../../lib/tradeCatalog';
 import type { AffiliateAttribution } from '../../lib/affiliate';
 import { SiteLayout } from '../components/SiteLayout';
@@ -27,12 +32,25 @@ interface CompaniesHousePreview {
   };
 }
 
+interface RegisterResponse {
+  success: boolean;
+  alreadyExists?: boolean;
+  emailVerified?: boolean;
+  createdNewAccount?: boolean;
+  needsEmailConfirmation?: boolean;
+  session?: { access_token: string; refresh_token: string } | null;
+  note?: string;
+}
+
 export const TradeRegisterPage: FC<{ affiliate?: AffiliateAttribution | null }> = ({
   affiliate = null,
 }) => {
   const { user } = useAuth();
   const { navigate } = useRouter();
   const [authOpen, setAuthOpen] = useState(false);
+  const [authContextMsg, setAuthContextMsg] = useState(
+    'Already have a Car AI account? Sign in to link your dealership application.',
+  );
 
   const [legalName, setLegalName] = useState('');
   const [tradingName, setTradingName] = useState('');
@@ -47,25 +65,34 @@ export const TradeRegisterPage: FC<{ affiliate?: AffiliateAttribution | null }> 
   const [supportingEvidenceNotes, setSupportingEvidenceNotes] = useState('');
   const [applicantName, setApplicantName] = useState('');
   const [applicantRole, setApplicantRole] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [authorityConfirmed, setAuthorityConfirmed] = useState(false);
 
   const [chLoading, setChLoading] = useState(false);
   const [chPreview, setChPreview] = useState<CompaniesHousePreview | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [submittedConfirmation, setSubmittedConfirmation] = useState<{
+    email: string;
+    businessName: string;
+  } | null>(null);
+  const [resendState, setResendState] = useState<'idle' | 'sending' | 'sent' | 'err'>('idle');
 
   usePageMeta({
     title: 'Dealer Registration — Car AI for Trade',
-    description: 'Apply for a verified Car AI motor trade account.',
+    description: 'Apply for a verified Car AI motor trade account in one step.',
     canonicalPath: '/trade/register',
     noIndex: true,
   });
 
-  const handleLookupCompany = async () => {
-    if (!user) {
-      setAuthOpen(true);
-      return;
+  useEffect(() => {
+    if (user?.email && !businessEmail.trim()) {
+      setBusinessEmail(user.email);
     }
+  }, [user?.email, businessEmail]);
+
+  const handleLookupCompany = async () => {
     if (!companyNumber.trim()) return;
     setChLoading(true);
     setChPreview(null);
@@ -86,17 +113,38 @@ export const TradeRegisterPage: FC<{ affiliate?: AffiliateAttribution | null }> 
     }
   };
 
+  const handleResendVerification = async () => {
+    if (!submittedConfirmation || !supabase) return;
+    setResendState('sending');
+    try {
+      const { error: resendErr } = await supabase.auth.resend({
+        type: 'signup',
+        email: submittedConfirmation.email,
+        options: {
+          emailRedirectTo: `${window.location.origin}/trade/dashboard?verified=1`,
+        },
+      });
+      setResendState(resendErr ? 'err' : 'sent');
+    } catch {
+      setResendState('err');
+    }
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!user) {
-      setAuthOpen(true);
+    setError(null);
+
+    if (!user && password.length < 8) {
+      setError('Choose a password of at least 8 characters to create your trade login.');
       return;
     }
+
     setSubmitting(true);
-    setError(null);
     try {
-      await invokeTradeFunction('trade-register', {
+      const resolvedEmail = (businessEmail || user?.email || '').trim().toLowerCase();
+      const res = await invokeTradeFunction<RegisterResponse>('trade-register', {
         action: 'register',
+        password: user ? undefined : password,
         legalName,
         tradingName,
         businessStructure,
@@ -104,7 +152,7 @@ export const TradeRegisterPage: FC<{ affiliate?: AffiliateAttribution | null }> 
         vatNumber,
         tradingAddress,
         websiteUrl,
-        businessEmail: businessEmail || user.email,
+        businessEmail: resolvedEmail,
         businessPhone,
         stockListingUrl,
         supportingEvidenceNotes,
@@ -112,9 +160,35 @@ export const TradeRegisterPage: FC<{ affiliate?: AffiliateAttribution | null }> 
         applicantRole,
         authorityConfirmed,
       });
+
+      if (res.session && supabase) {
+        await supabase.auth.setSession({
+          access_token: res.session.access_token,
+          refresh_token: res.session.refresh_token,
+        });
+        navigate('/trade/dashboard?submitted=1');
+        return;
+      }
+
+      if (res.needsEmailConfirmation) {
+        setSubmittedConfirmation({
+          email: resolvedEmail,
+          businessName: tradingName.trim() || legalName.trim(),
+        });
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+
       navigate('/trade/dashboard?submitted=1');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not submit application.');
+      const typed = err as Error & { code?: string };
+      if (typed.code === 'ACCOUNT_EXISTS') {
+        setAuthContextMsg(
+          'An account already exists for this business email. Sign in below to submit your application — all details you entered are preserved.',
+        );
+        setAuthOpen(true);
+      }
+      setError(typed.message || 'Could not submit application.');
     } finally {
       setSubmitting(false);
     }
@@ -122,46 +196,118 @@ export const TradeRegisterPage: FC<{ affiliate?: AffiliateAttribution | null }> 
 
   const isSoleTrader = businessStructure === 'sole_trader';
 
+  if (submittedConfirmation) {
+    return (
+      <SiteLayout affiliateNotice={affiliate}>
+        <div className="bg-[#F2F6FF] py-14 sm:py-20">
+          <div className="mx-auto max-w-2xl px-4 sm:px-6 lg:px-8">
+            <div className="rounded-3xl border border-emerald-200 bg-white p-7 shadow-xs sm:p-10">
+              <div className="inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-100 text-emerald-700">
+                <MailCheck className="h-6 w-6" />
+              </div>
+              <h1 className="mt-4 font-display text-3xl font-extrabold text-slate-950">
+                Trade application received
+              </h1>
+              <p className="mt-2 text-sm leading-relaxed text-slate-600">
+                We’ve saved the application for{' '}
+                <strong className="text-slate-950">{submittedConfirmation.businessName}</strong> and
+                created your Car AI trade login.
+              </p>
+
+              <div className="mt-6 rounded-2xl border border-[#0057FF]/20 bg-[#EEF4FF] p-5 text-sm text-slate-900">
+                <p className="font-bold text-[#0057FF]">One final step — confirm your email</p>
+                <p className="mt-1.5 leading-relaxed text-slate-700">
+                  We’ve sent a verification link to{' '}
+                  <strong className="text-slate-950">{submittedConfirmation.email}</strong>. Click
+                  that link to confirm ownership of your business email and move your application
+                  straight into priority manual review.
+                </p>
+                <p className="mt-2 text-xs text-slate-600">
+                  Your form details are already saved — you will not need to re-enter anything.
+                </p>
+              </div>
+
+              <div className="mt-6 flex flex-wrap items-center gap-3">
+                <Link
+                  to="/trade/dashboard"
+                  className="inline-flex h-11 items-center gap-2 rounded-xl bg-[#0057FF] px-5 text-sm font-bold text-white hover:bg-[#0046D5]"
+                >
+                  <span>Go to dealer portal</span>
+                  <ArrowRight className="h-4 w-4" />
+                </Link>
+                <button
+                  type="button"
+                  disabled={resendState === 'sending' || resendState === 'sent'}
+                  onClick={() => void handleResendVerification()}
+                  className="inline-flex h-11 cursor-pointer items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60"
+                >
+                  {resendState === 'sending'
+                    ? 'Resending…'
+                    : resendState === 'sent'
+                      ? 'Verification email resent'
+                      : 'Resend verification email'}
+                </button>
+              </div>
+              {resendState === 'err' && (
+                <p className="mt-2 text-xs text-rose-700">
+                  Could not resend right now — please check your spam folder or try again in a
+                  minute.
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      </SiteLayout>
+    );
+  }
+
   return (
     <SiteLayout affiliateNotice={affiliate}>
       <div className="bg-[#F2F6FF] py-12 sm:py-16">
         <div className="mx-auto max-w-3xl px-4 sm:px-6 lg:px-8">
-          <Link
-            to="/trade"
-            className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0057FF] hover:underline"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            <span>Back to Car AI for Dealers</span>
-          </Link>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Link
+              to="/trade"
+              className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0057FF] hover:underline"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>Back to Car AI for Dealers</span>
+            </Link>
+
+            {user ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800 ring-1 ring-emerald-200">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                <span>Signed in as {user.email}</span>
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthContextMsg(
+                    'Already have a Car AI account? Sign in to attach your dealership application.',
+                  );
+                  setAuthOpen(true);
+                }}
+                className="cursor-pointer text-xs font-semibold text-slate-600 hover:text-[#0057FF]"
+              >
+                Already have a Car AI account? <span className="font-bold underline">Sign in</span>
+              </button>
+            )}
+          </div>
 
           <div className="mt-4 rounded-3xl border border-slate-200 bg-white p-6 shadow-xs sm:p-10">
             <span className="inline-flex items-center gap-1.5 rounded-full bg-[#EEF4FF] px-3 py-1 text-xs font-extrabold uppercase tracking-wider text-[#0057FF]">
               <Building2 className="h-3.5 w-3.5" />
-              Trade application
+              One-step trade application
             </span>
             <h1 className="mt-3 font-display text-3xl font-extrabold text-slate-950">
               Apply for a Car AI trade account
             </h1>
             <p className="mt-2 text-sm text-slate-600">
-              Every application is reviewed manually before trade pricing and report credits are
+              Complete the form below — we’ll create your trade portal login and submit your
+              application in one step. Every dealership is verified manually before trade pricing is
               unlocked.
             </p>
-
-            {!user && (
-              <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#0057FF]/25 bg-[#EEF4FF] px-4 py-3.5 text-sm text-slate-900">
-                <span>
-                  Sign in with your <strong>business email</strong> first so we can verify ownership
-                  of your account.
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setAuthOpen(true)}
-                  className="cursor-pointer rounded-xl bg-[#0057FF] px-4 py-2 text-xs font-bold text-white hover:bg-[#0046D5]"
-                >
-                  Sign in / Create account
-                </button>
-              </div>
-            )}
 
             <div className="mt-5 flex items-start gap-2.5 rounded-2xl border border-slate-200 bg-[#F2F6FF]/70 px-4 py-3 text-xs text-slate-700">
               <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#0057FF]" />
@@ -307,6 +453,7 @@ export const TradeRegisterPage: FC<{ affiliate?: AffiliateAttribution | null }> 
                     id="tr-email"
                     type="email"
                     required
+                    autoComplete="email"
                     value={businessEmail}
                     onChange={(e) => setBusinessEmail(e.target.value)}
                     placeholder="buying@dealer.co.uk"
@@ -416,6 +563,53 @@ export const TradeRegisterPage: FC<{ affiliate?: AffiliateAttribution | null }> 
                 </div>
               </div>
 
+              {/* Single-step trade login creation (hidden if already signed in) */}
+              {!user && (
+                <div className="rounded-2xl border border-[#0057FF]/20 bg-[#F4F7FC] p-4 sm:p-5">
+                  <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-[#0057FF]">
+                    <Lock className="h-3.5 w-3.5" />
+                    <span>Your trade portal login</span>
+                  </div>
+                  <p className="mt-1 text-xs text-slate-600">
+                    We’ll create your Car AI login automatically using{' '}
+                    <strong className="text-slate-900">
+                      {businessEmail.trim() || 'your business email above'}
+                    </strong>{' '}
+                    so you can track approval and access your dealer dashboard.
+                  </p>
+                  <div className="mt-3">
+                    <label className="block text-xs font-bold text-slate-700" htmlFor="tr-pass">
+                      Choose a password *
+                    </label>
+                    <div className="relative mt-1">
+                      <input
+                        id="tr-pass"
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        autoComplete="new-password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="At least 8 characters"
+                        className="h-11 w-full rounded-xl border border-slate-300 bg-white pl-3.5 pr-11 text-sm focus:border-[#0057FF] focus:outline-none focus:ring-2 focus:ring-[#0057FF]/20"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((v) => !v)}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                      >
+                        {showPassword ? (
+                          <EyeOff className="h-4 w-4" />
+                        ) : (
+                          <Eye className="h-4 w-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <label className="flex cursor-pointer items-start gap-3 rounded-2xl border border-slate-200 bg-[#F2F6FF]/50 p-4 text-xs text-slate-700">
                 <input
                   type="checkbox"
@@ -445,11 +639,15 @@ export const TradeRegisterPage: FC<{ affiliate?: AffiliateAttribution | null }> 
                 {submitting ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    <span>Submitting application…</span>
+                    <span>
+                      {user ? 'Submitting application…' : 'Creating trade account & applying…'}
+                    </span>
                   </>
                 ) : (
                   <>
-                    <span>Submit trade application</span>
+                    <span>
+                      {user ? 'Submit trade application' : 'Create trade account & apply'}
+                    </span>
                     <ArrowRight className="h-4 w-4" />
                   </>
                 )}
@@ -462,7 +660,7 @@ export const TradeRegisterPage: FC<{ affiliate?: AffiliateAttribution | null }> 
       <AuthModal
         open={authOpen}
         onClose={() => setAuthOpen(false)}
-        contextMessage="Sign in or create a Car AI account using your business email to continue your dealer application."
+        contextMessage={authContextMsg}
       />
     </SiteLayout>
   );

@@ -197,17 +197,21 @@ export async function invokeTradeFunction<TRes>(
 
   if (error) {
     let msg = error.message || `Request to ${slug} failed.`;
+    let code: string | undefined;
     const ctx = (error as { context?: Response }).context;
     if (ctx) {
       const raw = await ctx.clone().text().catch(() => '');
       try {
-        const parsed = JSON.parse(raw) as { error?: string; message?: string };
+        const parsed = JSON.parse(raw) as { error?: string; message?: string; code?: string };
         msg = parsed.error || parsed.message || msg;
+        code = parsed.code;
       } catch {
         if (raw) msg = raw;
       }
     }
-    throw new Error(msg);
+    const err = new Error(msg) as Error & { code?: string };
+    if (code) err.code = code;
+    throw err;
   }
 
   if (!data || (data as { error?: string }).error) {
