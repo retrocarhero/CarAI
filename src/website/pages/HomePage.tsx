@@ -214,16 +214,20 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
             {/* Right: Crisp White-Framed Product Collage */}
             <div className="relative lg:col-span-6">
               <div className="relative overflow-hidden rounded-3xl border border-white/25 bg-white p-2.5 shadow-[0_28px_70px_rgba(7,17,32,0.32)]">
-                <div className="overflow-hidden rounded-2xl bg-slate-100">
+                <Link
+                  to="/sample-report"
+                  aria-label="Open full illustrative sample report for 2017 BMW M3 Competition YN67 KXF"
+                  className="block overflow-hidden rounded-2xl bg-slate-100"
+                >
                   <img
-                    src="/images/inspection-bay.jpg"
-                    alt="Modern dark-blue SUV inside a bright daylight vehicle inspection bay"
-                    className="aspect-[16/11] w-full object-cover"
+                    src="/images/m3-inspection-bay.jpg"
+                    alt="2017 Silverstone Blue BMW M3 Competition (F80) with UK registration YN67 KXF inside a bright daylight vehicle inspection bay"
+                    className="aspect-[16/11] w-full object-cover transition-transform duration-300 hover:scale-[1.015]"
                   />
-                </div>
+                </Link>
 
                 {/* Floating UI preview cards (clearly illustrative) */}
-                <div className="animate-float-slow absolute left-5 top-5 hidden items-center gap-2.5 rounded-2xl border border-slate-100 bg-white/95 px-3.5 py-2.5 shadow-lg backdrop-blur-md sm:flex">
+                <div className="animate-float-slow pointer-events-none absolute left-5 top-5 hidden items-center gap-2.5 rounded-2xl border border-slate-100 bg-white/95 px-3.5 py-2.5 shadow-lg backdrop-blur-md sm:flex">
                   <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700">
                     <ShieldCheck className="h-4 w-4" />
                   </span>
@@ -231,11 +235,11 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
                     <p className="text-[10px] font-bold uppercase tracking-wide text-slate-400">
                       Experian · Sample
                     </p>
-                    <p className="text-xs font-extrabold text-slate-900">No finance recorded</p>
+                    <p className="text-xs font-extrabold text-slate-900">No issues recorded</p>
                   </div>
                 </div>
 
-                <div className="animate-float-delayed absolute right-5 top-16 hidden items-center gap-2.5 rounded-2xl border border-slate-100 bg-white/95 px-3.5 py-2.5 shadow-lg backdrop-blur-md sm:flex">
+                <div className="animate-float-delayed pointer-events-none absolute right-5 top-16 hidden items-center gap-2.5 rounded-2xl border border-slate-100 bg-white/95 px-3.5 py-2.5 shadow-lg backdrop-blur-md sm:flex">
                   <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#EEF4FF] text-[#0057FF]">
                     <Gauge className="h-4 w-4" />
                   </span>
@@ -243,7 +247,7 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
                     <p className="text-[10px] font-bold uppercase tracking-wide text-slate-400">
                       DVSA · Sample
                     </p>
-                    <p className="text-xs font-extrabold text-slate-900">44,812 mi consistent</p>
+                    <p className="text-xs font-extrabold text-slate-900">46,820 mi consistent</p>
                   </div>
                 </div>
 
@@ -257,7 +261,7 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
                       <span className="px-2 py-0.5">YN67 KXF</span>
                     </span>
                     <span className="text-xs font-bold text-slate-800">
-                      Illustrative preview · Retail £32,450
+                      2017 BMW M3 Comp · Retail £36,495
                     </span>
                   </div>
                   <Link
@@ -362,9 +366,11 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
                 </span>
                 <div>
                   <p className="font-display text-sm font-extrabold text-slate-950">
-                    2017 BMW M3 Competition
+                    2017 BMW M3 Competition (F80)
                   </p>
-                  <p className="text-xs text-slate-500">3.0 Petrol · Blue</p>
+                  <p className="text-xs text-slate-500">
+                    3.0 Petrol (2,979 cc) · Silverstone Blue · 46,820 mi
+                  </p>
                 </div>
               </div>
               <span className="rounded-full bg-amber-100 px-3 py-1 text-[11px] font-bold text-amber-900">
@@ -411,7 +417,7 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
                       { label: 'Outstanding finance', value: 'None recorded', sub: 'HP / PCP / lease' },
                       { label: 'Stolen check', value: 'None recorded', sub: 'Police database' },
                       { label: 'MIAFTR write-off', value: 'None recorded', sub: 'Cat A / B / S / N' },
-                      { label: 'Export / scrap', value: 'No marker', sub: 'DVLA & Experian' },
+                      { label: 'Salvage / export', value: 'None recorded', sub: 'SalvageGuide & DVLA' },
                     ].map((cell) => (
                       <div
                         key={cell.label}
@@ -443,9 +449,19 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
                   {/* Visual bar mileage progression */}
                   <div className="grid gap-4 rounded-2xl bg-[#F4F7FC] p-5 sm:grid-cols-3">
                     {[
-                      { year: '2022', miles: '31,904 mi', pct: '71%', note: '1 tyre advisory' },
-                      { year: '2023', miles: '38,490 mi', pct: '86%', note: 'Clean pass' },
-                      { year: '2024', miles: '44,812 mi', pct: '100%', note: '1 brake pad advisory' },
+                      {
+                        year: '2024',
+                        miles: '35,610 mi',
+                        pct: '76%',
+                        note: '1 minor: front brake pads wearing thin',
+                      },
+                      { year: '2025', miles: '41,290 mi', pct: '88%', note: 'Clean pass' },
+                      {
+                        year: '2026',
+                        miles: '46,820 mi',
+                        pct: '100%',
+                        note: '1 advisory: nearside rear tyre worn',
+                      },
                     ].map((m) => (
                       <div key={m.year} className="rounded-xl bg-white p-4 shadow-2xs">
                         <div className="flex items-center justify-between text-xs font-bold">
@@ -481,15 +497,16 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
                       Supplier estimate · Auto Trader via One Auto API
                     </span>
                   </div>
-                  <div className="grid gap-4 sm:grid-cols-3">
+                  <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                     {[
-                      { label: 'Trade / part-ex', value: '£27,150', bar: 'bg-slate-400', w: '83%' },
-                      { label: 'Private sale', value: '£29,800', bar: 'bg-[#0057FF]', w: '92%' },
-                      { label: 'Forecourt retail', value: '£32,450', bar: 'bg-emerald-500', w: '100%' },
+                      { label: 'Trade baseline', value: '£30,400', bar: 'bg-slate-400', w: '83%' },
+                      { label: 'Part-exchange', value: '£31,250', bar: 'bg-slate-500', w: '86%' },
+                      { label: 'Private sale', value: '£33,950', bar: 'bg-[#0057FF]', w: '93%' },
+                      { label: 'Dealer retail', value: '£36,495', bar: 'bg-emerald-500', w: '100%' },
                     ].map((v) => (
                       <div key={v.label} className="rounded-2xl border border-slate-200 bg-[#F4F7FC] p-5">
                         <p className="text-xs font-semibold text-slate-500">{v.label}</p>
-                        <p className="mt-1 font-display text-3xl font-extrabold text-slate-950">
+                        <p className="mt-1 font-display text-2xl font-extrabold text-slate-950 sm:text-3xl">
                           {v.value}
                         </p>
                         <div className="mt-4 h-2 w-full overflow-hidden rounded-full bg-white">
@@ -498,6 +515,9 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
                       </div>
                     ))}
                   </div>
+                  <p className="mt-3 text-xs text-slate-500">
+                    Matched derivative: <strong>BMW M3 3.0 BiTurbo Competition Saloon 4dr Petrol DCT (450 ps)</strong> at 46,820 miles.
+                  </p>
                 </div>
               )}
 
@@ -518,9 +538,18 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
                         Top things to check on the day
                       </p>
                       <ul className="mt-3 space-y-2.5 text-sm text-slate-800">
-                        <li>• Confirm the 1,200-mile running-in service is stamped/logged.</li>
-                        <li>• Check rear brake disc lip &amp; pads (flagged in Oct 2024 MOT).</li>
-                        <li>• Look underneath for rear diff seal weeping or bush play.</li>
+                        <li>
+                          • Verify Litchfield invoice for the 4-pin S55 crank hub capture plate and
+                          check chargecooler core for coolant weeping.
+                        </li>
+                        <li>
+                          • Inspect nearside rear 285/30 R20 Michelin PS4S inner shoulder wear
+                          (Oct 2026 MOT advisory) &amp; Ohlins damper seals.
+                        </li>
+                        <li>
+                          • Confirm DCT sump pan dryness and differential bush integrity following
+                          Donington Park track sessions.
+                        </li>
                       </ul>
                     </div>
                     <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-5">
@@ -528,9 +557,14 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
                         Ballpark UK garage allowances
                       </p>
                       <ul className="mt-3 space-y-2.5 text-sm text-slate-800">
-                        <li>• Rear discs &amp; pads: approx. £550 – £850</li>
-                        <li>• 4-wheel alignment: approx. £120 – £180</li>
-                        <li>• Charge-cooler check if coolant loss is spotted</li>
+                        <li>
+                          • S55 crank hub / timing drive: £1,800 – £2,600{' '}
+                          <span className="text-xs text-slate-600">
+                            (excluded by default — verify Litchfield invoice)
+                          </span>
+                        </li>
+                        <li>• Chargecooler core &amp; rear subframe bushes: £480 – £920</li>
+                        <li>• Replacement nearside rear tyre allowance: ~£220</li>
                       </ul>
                     </div>
                   </div>
