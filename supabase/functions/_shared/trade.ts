@@ -428,6 +428,18 @@ function timingSafeStringEqual(a: string, b: string): boolean {
 }
 
 /**
+ * Verifies an internal server-to-server call between Car AI Edge Functions using
+ * constant-time comparison against `SUPABASE_SERVICE_ROLE_KEY`.
+ */
+export function isVerifiedInternalServiceKey(req: Request): boolean {
+  const internalKey = req.headers.get('x-internal-trade-key')?.trim() ?? '';
+  if (!internalKey) return false;
+  const cfg = getSupabaseServerConfig();
+  if (!cfg?.serviceKey) return false;
+  return timingSafeStringEqual(internalKey, cfg.serviceKey);
+}
+
+/**
  * Verifies an internal server-to-server call originating from `trade-report` after a
  * dealer credit has already been atomically reserved.
  * Requires BOTH:

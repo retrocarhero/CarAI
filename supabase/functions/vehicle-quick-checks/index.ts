@@ -1,6 +1,7 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
 import { checkUserRateLimit, logApiUsage, requireAuthenticatedUser } from '../_shared/auth.ts';
 import { resolveUserEntitlement } from '../_shared/entitlements.ts';
+import { verifyInternalTradeReportCall } from '../_shared/trade.ts';
 import { generateTop3Checks } from '../_shared/buyingGuide.ts';
 import type { VehicleOsintRequest } from '../_shared/types.ts';
 import { formatUkVrm, isValidUkVrm, normaliseVrm } from '../_shared/vrm.ts';
@@ -31,21 +32,6 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return errorResponse('Method not allowed. Use POST.', 405);
   }
 
-  const auth = await requireAuthenticatedUser(req);
-  if (!auth.ok) {
-    return errorResponse(auth.message, auth.status);
-  }
-
-  const entitlement = await resolveUserEntitlement(auth.user);
-  const hourlyLimit = entitlement.effectivePaid ? 60 : 15;
-  const withinLimit = await checkUserRateLimit(auth.user.id, 'vehicle-quick-checks', hourlyLimit);
-  if (!withinLimit) {
-    return errorResponse(
-      `Hourly AI quick checks limit (${hourlyLimit}/hr) reached. Please wait or unlock a full report.`,
-      429,
-    );
-  }
-
   let body: QuickChecksRequest;
   try {
     body = (await req.json()) as QuickChecksRequest;
@@ -56,6 +42,28 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const normalised = normaliseVrm(body.vrm ?? '');
   if (!isValidUkVrm(normalised)) {
     return errorResponse('Provide a valid UK registration mark (vrm).', 400);
+  }
+
+  const internalTrade = await verifyInternalTradeReportCall(req, normalised);
+  let effectiveUserId: string | null = null;
+  if (internalTrade.ok) {
+    effectiveUserId = internalTrade.userId;
+  } else {
+    const auth = await requireAuthenticatedUser(req);
+    if (!auth.ok) {
+      return errorResponse(auth.message, auth.status);
+    }
+    effectiveUserId = auth.user.id;
+
+    const entitlement = await resolveUserEntitlement(auth.user);
+    const hourlyLimit = entitlement.effectivePaid ? 60 : 15;
+    const withinLimit = await checkUserRateLimit(effectiveUserId, 'vehicle-quick-checks', hourlyLimit);
+    if (!withinLimit) {
+      return errorResponse(
+        `Hourly AI quick checks limit (${hourlyLimit}/hr) reached. Please wait or unlock a full report.`,
+        429,
+      );
+    }
   }
 
   const formatted = formatUkVrm(normalised);
@@ -77,7 +85,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
   };
 
   await logApiUsage({
-    userId: auth.user.id,
+    userId: effectiveUserId,
     functionName: 'vehicle-quick-checks',
     provider: 'gemini',
     vrm: normalised,

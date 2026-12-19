@@ -8,6 +8,7 @@ import {
 } from '../_shared/auth.ts';
 import { getDvsaAccessToken } from '../_shared/dvsaAuth.ts';
 import { resolveUserEntitlement } from '../_shared/entitlements.ts';
+import { isVerifiedInternalServiceKey } from '../_shared/trade.ts';
 import { evaluateRedFlags } from '../_shared/redFlags.ts';
 import type {
   DvlaVehicleRecord,
@@ -290,7 +291,10 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return errorResponse('Invalid JSON request body.', 400);
   }
 
-  const auth = await requireAuthenticatedUser(req);
+  const internalService = isVerifiedInternalServiceKey(req);
+  const auth = internalService
+    ? ({ ok: false, status: 401, message: 'Internal call' } as const)
+    : await requireAuthenticatedUser(req);
   let publicIpHash: string | null = null;
 
   // Batch mode: { vrms: string[] } — always requires authentication
@@ -349,7 +353,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
       return errorResponse('Invalid UK vehicle registration mark.', 400);
     }
 
-    if (auth.ok) {
+    if (internalService) {
+      // Authorised internal call from trade-report or partner-api (already rate-limited upstream)
+    } else if (auth.ok) {
       const entitlement = await resolveUserEntitlement(auth.user);
       const userHourlyLimit = entitlement.planTier === 'trade_pro' ? 120 : 60;
       const withinLimit = await checkUserRateLimit(auth.user.id, 'vehicle-lookup', userHourlyLimit);
