@@ -162,23 +162,16 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
           className="pointer-events-none absolute -left-24 bottom-0 h-[340px] w-[340px] rounded-full bg-[#FFD426]/15 blur-3xl"
         />
 
-        <div className="relative mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
-          <div className="grid items-center gap-12 lg:grid-cols-12 lg:gap-14">
+        <div className="relative mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+          <div className="grid items-center gap-10 lg:grid-cols-12 lg:gap-8">
             {/* Left: Headline + UK Plate Search */}
-            <div className="lg:col-span-6">
-              <div className="flex items-center gap-3">
-                <img
-                  src="/images/car-ai-mascot.png"
-                  alt="Car AI mascot holding a verified shield and scanning a car report"
-                  className="h-16 w-16 shrink-0 object-contain drop-shadow-[0_10px_18px_rgba(7,17,32,0.35)] sm:h-20 sm:w-20 lg:hidden"
-                />
-                <div className="inline-flex items-center gap-2 rounded-full border border-white/25 bg-white/12 px-3.5 py-1.5 text-xs font-bold text-white backdrop-blur-xs">
-                  <Sparkles className="h-3.5 w-3.5 text-[#FFD426]" />
-                  <span>UK vehicle checks + AI buying intelligence</span>
-                </div>
+            <div className="lg:col-span-5">
+              <div className="inline-flex items-center gap-2 rounded-full border border-white/25 bg-white/12 px-3.5 py-1.5 text-xs font-bold text-white backdrop-blur-xs">
+                <Sparkles className="h-3.5 w-3.5 text-[#FFD426]" />
+                <span>UK vehicle checks + AI buying intelligence</span>
               </div>
 
-              <h1 className="mt-5 font-display text-4xl font-extrabold leading-[1.06] tracking-tight text-white sm:text-5xl lg:text-[56px]">
+              <h1 className="mt-5 font-display text-4xl font-extrabold leading-[1.06] tracking-tight text-white sm:text-5xl lg:text-[52px] xl:text-[56px]">
                 Know the whole story{' '}
                 <span className="text-[#FF7A29] drop-shadow-[0_2px_10px_rgba(7,17,32,0.25)]">
                   before you buy.
@@ -219,13 +212,30 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
               </div>
             </div>
 
-            {/* Right: Crisp White-Framed Product Collage with Rollover Damage Reveal */}
-            <div className="relative lg:col-span-6">
-              {/* Car AI mascot peeking beside the M3 card on desktop, pointing into the report */}
+            {/* Right: Prominent Car AI Mascot + White-Framed M3 Rollover Card */}
+            <div className="relative lg:col-span-7 lg:pl-28 xl:pl-36">
+              {/* Mobile/tablet prominent mascot standing above the M3 card */}
+              <div className="relative -mb-10 flex justify-center lg:hidden">
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-4 h-36 w-36 rounded-full bg-[#60A5FA]/35 blur-2xl"
+                />
+                <img
+                  src="/images/car-ai-mascot.png"
+                  alt="Car AI mascot holding a verified shield and scanning a car report"
+                  className="relative z-20 h-44 w-44 object-contain drop-shadow-[0_18px_28px_rgba(7,17,32,0.45)] sm:h-52 sm:w-52"
+                />
+              </div>
+
+              {/* Desktop large prominent mascot standing beside the M3 card, scanner aimed into the report */}
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute -bottom-2 left-2 z-10 hidden h-56 w-56 rounded-full bg-[#60A5FA]/30 blur-3xl lg:block"
+              />
               <img
                 src="/images/car-ai-mascot.png"
                 alt="Car AI mascot with glowing vehicle scanner pointing at the M3 report"
-                className="pointer-events-none absolute -bottom-5 -left-16 z-20 hidden w-44 select-none object-contain drop-shadow-[0_18px_30px_rgba(7,17,32,0.45)] lg:block xl:-left-20 xl:w-48"
+                className="pointer-events-none absolute -bottom-8 -left-4 z-20 hidden w-64 select-none object-contain drop-shadow-[0_24px_38px_rgba(7,17,32,0.5)] lg:block xl:-bottom-10 xl:-left-2 xl:w-[300px]"
               />
               <div
                 onMouseEnter={() => setRevealDamage(true)}
@@ -323,7 +333,7 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
                 </div>
 
                 {/* Bottom overlay bar inside card */}
-                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[#F4F7FC] px-4 py-3">
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[#F4F7FC] px-4 py-3 lg:pl-24 xl:pl-28">
                   <div className="flex items-center gap-2.5">
                     <span className="uk-plate-font inline-flex items-center overflow-hidden rounded-md border border-slate-900/15 bg-[#FFD426] text-xs font-extrabold text-slate-950">
                       <span className="bg-[#0047AB] px-1 py-0.5 text-[8px] font-bold text-white">
