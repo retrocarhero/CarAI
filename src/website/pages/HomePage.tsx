@@ -163,12 +163,19 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
         />
 
         <div className="relative mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
-          <div className="grid items-center gap-12 lg:grid-cols-12 lg:gap-10">
+          <div className="grid items-center gap-12 lg:grid-cols-12 lg:gap-14">
             {/* Left: Headline + UK Plate Search */}
             <div className="lg:col-span-6">
-              <div className="inline-flex items-center gap-2 rounded-full border border-white/25 bg-white/12 px-3.5 py-1.5 text-xs font-bold text-white backdrop-blur-xs">
-                <Sparkles className="h-3.5 w-3.5 text-[#FFD426]" />
-                <span>UK vehicle checks + AI buying intelligence</span>
+              <div className="flex items-center gap-3">
+                <img
+                  src="/images/car-ai-mascot.png"
+                  alt="Car AI mascot holding a verified shield and scanning a car report"
+                  className="h-16 w-16 shrink-0 object-contain drop-shadow-[0_10px_18px_rgba(7,17,32,0.35)] sm:h-20 sm:w-20 lg:hidden"
+                />
+                <div className="inline-flex items-center gap-2 rounded-full border border-white/25 bg-white/12 px-3.5 py-1.5 text-xs font-bold text-white backdrop-blur-xs">
+                  <Sparkles className="h-3.5 w-3.5 text-[#FFD426]" />
+                  <span>UK vehicle checks + AI buying intelligence</span>
+                </div>
               </div>
 
               <h1 className="mt-5 font-display text-4xl font-extrabold leading-[1.06] tracking-tight text-white sm:text-5xl lg:text-[56px]">
@@ -214,6 +221,12 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
 
             {/* Right: Crisp White-Framed Product Collage with Rollover Damage Reveal */}
             <div className="relative lg:col-span-6">
+              {/* Car AI mascot peeking beside the M3 card on desktop, pointing into the report */}
+              <img
+                src="/images/car-ai-mascot.png"
+                alt="Car AI mascot with glowing vehicle scanner pointing at the M3 report"
+                className="pointer-events-none absolute -bottom-5 -left-16 z-20 hidden w-44 select-none object-contain drop-shadow-[0_18px_30px_rgba(7,17,32,0.45)] lg:block xl:-left-20 xl:w-48"
+              />
               <div
                 onMouseEnter={() => setRevealDamage(true)}
                 onMouseLeave={() => setRevealDamage(false)}
@@ -776,24 +789,45 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
         </div>
       </section>
 
-      {/* 9. Vibrant Final CTA */}
+      {/* 9. Vibrant Final CTA — "Use your intelligence" with Car AI Mascot */}
       <section className="bg-white py-20">
-        <div className="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8">
-          <div className="rounded-3xl bg-gradient-to-br from-[#0057FF] via-[#0F62FE] to-[#2563EB] px-6 py-12 text-center text-white shadow-2xl shadow-[#0057FF]/25 sm:px-12 sm:py-16">
-            <h2 className="font-display text-3xl font-extrabold sm:text-4xl">
-              Ready to check a car?
-            </h2>
-            <p className="mt-2.5 text-sm text-blue-100 sm:text-base">
-              Enter any UK registration for a free instant DVLA &amp; MOT check.
-            </p>
-            <div className="mx-auto mt-7 max-w-xl text-left">
-              <VrmSearchBar
-                onSubmitVrm={handleSearch}
-                buttonLabel="Get free check"
-                placeholder="AB12 CDE"
-                variant="hero"
-                onDark
-              />
+        <div className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8">
+          <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-[#0057FF] via-[#0F62FE] to-[#2563EB] px-6 py-10 text-white shadow-2xl shadow-[#0057FF]/25 sm:px-10 sm:py-12 lg:px-12">
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute -left-16 -top-16 h-64 w-64 rounded-full bg-white/10 blur-3xl"
+            />
+            <div className="relative flex flex-col items-center gap-7 text-center md:flex-row md:items-center md:gap-10 md:text-left">
+              <div className="shrink-0">
+                <img
+                  src="/images/car-ai-mascot.png"
+                  alt="Car AI mascot encouraging smart vehicle checks"
+                  className="h-32 w-32 object-contain drop-shadow-[0_14px_24px_rgba(7,17,32,0.38)] sm:h-40 sm:w-40 md:h-44 md:w-44"
+                />
+              </div>
+
+              <div className="min-w-0 flex-1">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-white/25 bg-white/15 px-3 py-1 text-[11px] font-extrabold uppercase tracking-wider text-white">
+                  <Sparkles className="h-3 w-3 text-[#FFD426]" />
+                  <span>Smart buyer advantage</span>
+                </span>
+                <h2 className="mt-3 font-display text-3xl font-extrabold leading-tight sm:text-4xl">
+                  Use your <span className="text-[#FFD426]">intelligence</span> before you buy.
+                </h2>
+                <p className="mt-2.5 max-w-xl text-sm leading-relaxed text-blue-100 sm:text-base">
+                  Don&apos;t rely on guesswork or seller promises. Pop any UK registration below for
+                  a free instant DVLA &amp; MOT check.
+                </p>
+                <div className="mt-6 max-w-xl text-left">
+                  <VrmSearchBar
+                    onSubmitVrm={handleSearch}
+                    buttonLabel="Get free check"
+                    placeholder="AB12 CDE"
+                    variant="hero"
+                    onDark
+                  />
+                </div>
+              </div>
             </div>
           </div>
         </div>
