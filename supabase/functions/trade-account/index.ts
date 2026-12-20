@@ -5,6 +5,7 @@ import {
   fetchAuthUserEmailConfirmed,
   getActiveDealerMembership,
 } from '../_shared/trade.ts';
+import { generatePrefixedSecret, sha256Hex } from '../_shared/integration.ts';
 
 interface TradeAccountBody {
   action?:
@@ -13,13 +14,19 @@ interface TradeAccountBody {
     | 'submit_additional_info'
     | 'invite_member'
     | 'revoke_member'
-    | 'billing_portal';
+    | 'billing_portal'
+    | 'create_integration_token'
+    | 'list_integrations'
+    | 'revoke_integration';
   notes?: string;
   stockListingUrl?: string;
   websiteUrl?: string;
   email?: string;
   role?: 'manager' | 'buyer' | 'viewer';
   membershipId?: string;
+  partnerSlug?: string;
+  linkId?: string;
+  reason?: string;
 }
 
 Deno.serve(async (req: Request): Promise<Response> => {
@@ -265,6 +272,161 @@ Deno.serve(async (req: Request): Promise<Response> => {
       return errorResponse(pJson?.error?.message || 'Unable to open Stripe billing portal.', 502);
     }
     return jsonResponse({ success: true, url: pJson.url });
+  }
+
+  if (action === 'create_integration_token') {
+    if (role !== 'owner' && role !== 'manager') {
+      return errorResponse('Only dealership owners or managers can generate integration connect tokens.', 403);
+    }
+    if (organisation.verification_status !== 'approved') {
+      return errorResponse('Your dealership must be approved before connecting external software.', 403);
+    }
+
+    const cleanPartnerSlug = body.partnerSlug?.trim().toLowerCase() || null;
+    if (cleanPartnerSlug && !/^[a-z0-9][a-z0-9_-]{1,39}$/.test(cleanPartnerSlug)) {
+      return errorResponse('Invalid partnerSlug format.', 400);
+    }
+
+    const { raw, displayPrefix } = generatePrefixedSecret('cai_link_');
+    const tokenHash = await sha256Hex(raw);
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+
+    const insRes = await fetch(`${cfg.supabaseUrl}/rest/v1/integration_connect_tokens`, {
+      method: 'POST',
+      headers: { ...headers, Prefer: 'return=minimal' },
+      body: JSON.stringify({
+        organisation_id: orgId,
+        partner_slug: cleanPartnerSlug,
+        token_prefix: displayPrefix,
+        token_hash: tokenHash,
+        created_by_user_id: auth.user.id,
+        expires_at: expiresAt,
+      }),
+    });
+
+    if (!insRes.ok) {
+      const errTxt = await insRes.text().catch(() => '');
+      return errorResponse(
+        `Unable to generate connect token (${insRes.status})${errTxt ? `: ${errTxt.slice(0, 140)}` : ''}`,
+        500,
+      );
+    }
+
+    await appendDealerAuditLog({
+      organisationId: orgId,
+      actorUserId: auth.user.id,
+      actorEmail: auth.user.email,
+      action: 'integration_token_created',
+      metadata: { partnerSlug: cleanPartnerSlug, tokenPrefix: displayPrefix, expiresAt },
+    });
+
+    return jsonResponse({
+      success: true,
+      connectToken: raw,
+      tokenPrefix: displayPrefix,
+      partnerSlug: cleanPartnerSlug,
+      expiresAt,
+      note: 'Copy this single-use token now. It expires in 15 minutes and cannot be viewed again.',
+    });
+  }
+
+  if (action === 'list_integrations') {
+    const linksRes = await fetch(
+      `${cfg.supabaseUrl}/rest/v1/integration_dealer_links?organisation_id=eq.${encodeURIComponent(orgId)}&select=id,partner_client_id,external_dealer_id,external_dealer_name,status,granted_scopes,connected_via,revoked_at,revoked_reason,created_at,updated_at&order=created_at.desc&limit=50`,
+      { headers },
+    );
+    if (!linksRes.ok) {
+      return jsonResponse({ success: true, integrations: [] });
+    }
+    const links = (await linksRes.json().catch(() => [])) as Array<{
+      id: string;
+      partner_client_id: string;
+      external_dealer_id: string;
+      external_dealer_name: string | null;
+      status: string;
+      granted_scopes: string[];
+      connected_via: string;
+      revoked_at: string | null;
+      revoked_reason: string | null;
+      created_at: string;
+      updated_at: string;
+    }>;
+
+    const partnerIds = Array.from(new Set(links.map((l) => l.partner_client_id)));
+    const partnerMap = new Map<string, { slug: string; name: string; status: string }>();
+    if (partnerIds.length > 0) {
+      const pRes = await fetch(
+        `${cfg.supabaseUrl}/rest/v1/integration_partner_clients?id=in.(${partnerIds.map((id) => encodeURIComponent(id)).join(',')})&select=id,slug,name,status`,
+        { headers },
+      );
+      if (pRes.ok) {
+        const pRows = (await pRes.json().catch(() => [])) as Array<{
+          id: string;
+          slug: string;
+          name: string;
+          status: string;
+        }>;
+        for (const p of pRows) {
+          partnerMap.set(p.id, { slug: p.slug, name: p.name, status: p.status });
+        }
+      }
+    }
+
+    return jsonResponse({
+      success: true,
+      integrations: links.map((l) => ({
+        id: l.id,
+        partnerSlug: partnerMap.get(l.partner_client_id)?.slug ?? 'unknown',
+        partnerName: partnerMap.get(l.partner_client_id)?.name ?? 'External Platform',
+        partnerStatus: partnerMap.get(l.partner_client_id)?.status ?? 'unknown',
+        externalDealerId: l.external_dealer_id,
+        externalDealerName: l.external_dealer_name,
+        status: l.status,
+        grantedScopes: l.granted_scopes,
+        connectedVia: l.connected_via,
+        revokedAt: l.revoked_at,
+        revokedReason: l.revoked_reason,
+        createdAt: l.created_at,
+      })),
+    });
+  }
+
+  if (action === 'revoke_integration') {
+    if (role !== 'owner' && role !== 'manager') {
+      return errorResponse('Only dealership owners or managers can revoke platform connections.', 403);
+    }
+    const linkId = (body.linkId ?? '').trim();
+    if (!linkId) return errorResponse('linkId is required.', 400);
+    const reason = body.reason?.trim().slice(0, 300) || 'Revoked by dealership administrator.';
+
+    const patchRes = await fetch(
+      `${cfg.supabaseUrl}/rest/v1/integration_dealer_links?id=eq.${encodeURIComponent(linkId)}&organisation_id=eq.${encodeURIComponent(orgId)}&status=neq.revoked`,
+      {
+        method: 'PATCH',
+        headers: { ...headers, Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          status: 'revoked',
+          revoked_at: new Date().toISOString(),
+          revoked_reason: reason,
+          updated_at: new Date().toISOString(),
+        }),
+      },
+    );
+
+    if (!patchRes.ok) {
+      return errorResponse('Unable to revoke platform connection.', 500);
+    }
+
+    await appendDealerAuditLog({
+      organisationId: orgId,
+      actorUserId: auth.user.id,
+      actorEmail: auth.user.email,
+      action: 'partner_disconnected',
+      reason,
+      metadata: { linkId },
+    });
+
+    return jsonResponse({ success: true });
   }
 
   // Default: overview

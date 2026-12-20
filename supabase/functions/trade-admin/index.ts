@@ -11,6 +11,21 @@ import {
   type DealerVerificationStatus,
   type TradePackageRow,
 } from '../_shared/trade.ts';
+import {
+  generatePrefixedSecret,
+  isLoopbackHostname,
+  sha256Hex,
+  type PartnerScope,
+} from '../_shared/integration.ts';
+
+const VALID_PARTNER_SCOPES: PartnerScope[] = [
+  'dealers:connect',
+  'catalog:read',
+  'vehicles:identify',
+  'reports:read',
+  'reports:generate',
+  'billing:checkout',
+];
 
 interface AdminBody {
   action?:
@@ -21,7 +36,12 @@ interface AdminBody {
     | 'update_endpoint_cost'
     | 'update_package'
     | 'update_settings'
-    | 'profitability';
+    | 'profitability'
+    | 'list_partner_clients'
+    | 'create_partner_client'
+    | 'rotate_partner_key'
+    | 'update_partner_client'
+    | 'admin_link_dealer';
   statusFilter?: string;
   organisationId?: string;
   newStatus?: DealerVerificationStatus;
@@ -44,6 +64,20 @@ interface AdminBody {
   defaultSubscriptionExpiryDays?: number;
   defaultVatRateBps?: number;
   liveBillingEnabled?: boolean;
+  // Partner integration management fields
+  partnerClientId?: string;
+  slug?: string;
+  name?: string;
+  partnerStatus?: 'active' | 'suspended' | 'revoked';
+  allowedScopes?: string[];
+  allowedRedirectOrigins?: string[];
+  sandboxRedirectOrigins?: string[];
+  rateLimitPerHour?: number;
+  webhookUrl?: string | null;
+  contactEmail?: string | null;
+  notes?: string | null;
+  externalDealerId?: string;
+  externalDealerName?: string | null;
 }
 
 const VALID_STATUSES = new Set<DealerVerificationStatus>([
@@ -408,6 +442,339 @@ Deno.serve(async (req: Request): Promise<Response> => {
       byDealer: Array.from(byDealer.values()),
       bySupplier: Array.from(bySupplier.values()),
     });
+  }
+
+  // --------------------------------------------------------------------------
+  // External Partner Integration Management (DealShield & future partners)
+  // --------------------------------------------------------------------------
+  if (body.action === 'list_partner_clients') {
+    const [clientsRes, linksRes] = await Promise.all([
+      fetch(
+        `${cfg.supabaseUrl}/rest/v1/integration_partner_clients?select=id,slug,name,status,api_key_prefix,allowed_scopes,allowed_redirect_origins,sandbox_redirect_origins,webhook_url,rate_limit_per_hour,contact_email,notes,last_used_at,created_at,updated_at&order=created_at.desc`,
+        { headers },
+      ),
+      fetch(
+        `${cfg.supabaseUrl}/rest/v1/integration_dealer_links?select=id,partner_client_id,organisation_id,external_dealer_id,external_dealer_name,status,connected_via,created_at&order=created_at.desc&limit=500`,
+        { headers },
+      ),
+    ]);
+    const clients = clientsRes.ok
+      ? ((await clientsRes.json().catch(() => [])) as Array<Record<string, unknown>>)
+      : [];
+    const links = linksRes.ok
+      ? ((await linksRes.json().catch(() => [])) as Array<{
+          id: string;
+          partner_client_id: string;
+          organisation_id: string;
+          external_dealer_id: string;
+          external_dealer_name: string | null;
+          status: string;
+          connected_via: string;
+          created_at: string;
+        }>)
+      : [];
+
+    const activeCountByPartner = new Map<string, number>();
+    for (const l of links) {
+      if (l.status === 'active') {
+        activeCountByPartner.set(
+          l.partner_client_id,
+          (activeCountByPartner.get(l.partner_client_id) ?? 0) + 1,
+        );
+      }
+    }
+
+    return jsonResponse({
+      success: true,
+      clients: clients.map((c) => ({
+        ...c,
+        activeDealerLinks: activeCountByPartner.get(String(c.id)) ?? 0,
+      })),
+      links,
+    });
+  }
+
+  if (body.action === 'create_partner_client') {
+    const slug = (body.slug ?? '').trim().toLowerCase();
+    const name = (body.name ?? '').trim();
+    if (!/^[a-z0-9][a-z0-9_-]{1,39}$/.test(slug)) {
+      return errorResponse(
+        'slug must be 2–40 lowercase alphanumeric characters, hyphens, or underscores (e.g. "dealshield").',
+        400,
+      );
+    }
+    if (!name || name.length > 120) {
+      return errorResponse('name is required (max 120 characters).', 400);
+    }
+
+    const scopes = Array.isArray(body.allowedScopes)
+      ? body.allowedScopes.filter((s): s is PartnerScope =>
+          VALID_PARTNER_SCOPES.includes(s as PartnerScope),
+        )
+      : VALID_PARTNER_SCOPES;
+
+    const origins = Array.isArray(body.allowedRedirectOrigins)
+      ? body.allowedRedirectOrigins
+          .map((o) => {
+            try {
+              const u = new URL(String(o));
+              return u.protocol === 'https:' && !isLoopbackHostname(u.hostname) ? u.origin : '';
+            } catch {
+              return '';
+            }
+          })
+          .filter(Boolean)
+      : [];
+
+    const sandboxOrigins = Array.isArray(body.sandboxRedirectOrigins)
+      ? body.sandboxRedirectOrigins
+          .map((o) => {
+            try {
+              const u = new URL(String(o));
+              return isLoopbackHostname(u.hostname) &&
+                (u.protocol === 'http:' || u.protocol === 'https:')
+                ? u.origin
+                : '';
+            } catch {
+              return '';
+            }
+          })
+          .filter(Boolean)
+      : [];
+
+    const rateLimit =
+      typeof body.rateLimitPerHour === 'number' && Number.isFinite(body.rateLimitPerHour)
+        ? Math.min(100000, Math.max(10, Math.round(body.rateLimitPerHour)))
+        : 600;
+
+    const { raw, displayPrefix } = generatePrefixedSecret('cai_pk_');
+    const apiKeyHash = await sha256Hex(raw);
+
+    const insRes = await fetch(`${cfg.supabaseUrl}/rest/v1/integration_partner_clients`, {
+      method: 'POST',
+      headers: { ...headers, Prefer: 'return=representation' },
+      body: JSON.stringify({
+        slug,
+        name,
+        status: 'active',
+        api_key_prefix: displayPrefix,
+        api_key_hash: apiKeyHash,
+        allowed_scopes: scopes.length > 0 ? scopes : VALID_PARTNER_SCOPES,
+        allowed_redirect_origins: origins,
+        sandbox_redirect_origins: sandboxOrigins,
+        rate_limit_per_hour: rateLimit,
+        webhook_url: body.webhookUrl?.trim() || null,
+        contact_email: body.contactEmail?.trim().toLowerCase() || null,
+        notes: body.notes?.trim().slice(0, 1000) || null,
+        created_by_user_id: admin.user.id,
+      }),
+    });
+
+    if (!insRes.ok) {
+      const errTxt = await insRes.text().catch(() => '');
+      return errorResponse(
+        `Failed to create partner client (${insRes.status}): ${errTxt.slice(0, 180)}`,
+        insRes.status === 409 ? 409 : 400,
+      );
+    }
+
+    const created = (await insRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+    const client = created[0] ? { ...created[0] } : null;
+    if (client) delete client.api_key_hash;
+
+    await appendDealerAuditLog({
+      actorUserId: admin.user.id,
+      actorEmail: admin.user.email,
+      action: 'partner_client_created',
+      metadata: { slug, name, apiKeyPrefix: displayPrefix, scopes },
+    });
+
+    return jsonResponse({
+      success: true,
+      client,
+      apiKey: raw,
+      warning:
+        'Store this API key securely server-side now (X-CarAI-Partner-Key). It will never be shown again.',
+    });
+  }
+
+  if (body.action === 'rotate_partner_key') {
+    const partnerClientId = (body.partnerClientId ?? '').trim();
+    if (!partnerClientId) return errorResponse('partnerClientId is required.', 400);
+
+    const { raw, displayPrefix } = generatePrefixedSecret('cai_pk_');
+    const apiKeyHash = await sha256Hex(raw);
+
+    const patchRes = await fetch(
+      `${cfg.supabaseUrl}/rest/v1/integration_partner_clients?id=eq.${encodeURIComponent(partnerClientId)}`,
+      {
+        method: 'PATCH',
+        headers: { ...headers, Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          api_key_prefix: displayPrefix,
+          api_key_hash: apiKeyHash,
+          updated_at: new Date().toISOString(),
+        }),
+      },
+    );
+
+    if (!patchRes.ok) {
+      return errorResponse('Unable to rotate partner API key.', 500);
+    }
+
+    await appendDealerAuditLog({
+      actorUserId: admin.user.id,
+      actorEmail: admin.user.email,
+      action: 'partner_key_rotated',
+      metadata: { partnerClientId, newPrefix: displayPrefix },
+    });
+
+    return jsonResponse({
+      success: true,
+      partnerClientId,
+      apiKeyPrefix: displayPrefix,
+      apiKey: raw,
+      warning: 'Previous partner API key is invalidated immediately. Store this new key securely now.',
+    });
+  }
+
+  if (body.action === 'update_partner_client') {
+    const partnerClientId = (body.partnerClientId ?? '').trim();
+    if (!partnerClientId) return errorResponse('partnerClientId is required.', 400);
+
+    const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+    if (body.partnerStatus && ['active', 'suspended', 'revoked'].includes(body.partnerStatus)) {
+      patch.status = body.partnerStatus;
+    }
+    if (Array.isArray(body.allowedScopes)) {
+      const valid = body.allowedScopes.filter((s): s is PartnerScope =>
+        VALID_PARTNER_SCOPES.includes(s as PartnerScope),
+      );
+      if (valid.length > 0) patch.allowed_scopes = valid;
+    }
+    if (Array.isArray(body.allowedRedirectOrigins)) {
+      patch.allowed_redirect_origins = body.allowedRedirectOrigins
+        .map((o) => {
+          try {
+            const u = new URL(String(o));
+            return u.protocol === 'https:' && !isLoopbackHostname(u.hostname) ? u.origin : '';
+          } catch {
+            return '';
+          }
+        })
+        .filter(Boolean);
+    }
+    if (Array.isArray(body.sandboxRedirectOrigins)) {
+      patch.sandbox_redirect_origins = body.sandboxRedirectOrigins
+        .map((o) => {
+          try {
+            const u = new URL(String(o));
+            return isLoopbackHostname(u.hostname) &&
+              (u.protocol === 'http:' || u.protocol === 'https:')
+              ? u.origin
+              : '';
+          } catch {
+            return '';
+          }
+        })
+        .filter(Boolean);
+    }
+    if (typeof body.rateLimitPerHour === 'number' && Number.isFinite(body.rateLimitPerHour)) {
+      patch.rate_limit_per_hour = Math.min(100000, Math.max(10, Math.round(body.rateLimitPerHour)));
+    }
+    if (body.webhookUrl !== undefined) {
+      patch.webhook_url = body.webhookUrl ? body.webhookUrl.trim() : null;
+    }
+    if (body.contactEmail !== undefined) {
+      patch.contact_email = body.contactEmail ? body.contactEmail.trim().toLowerCase() : null;
+    }
+    if (body.notes !== undefined) {
+      patch.notes = body.notes ? body.notes.trim().slice(0, 1000) : null;
+    }
+
+    const patchRes = await fetch(
+      `${cfg.supabaseUrl}/rest/v1/integration_partner_clients?id=eq.${encodeURIComponent(partnerClientId)}`,
+      {
+        method: 'PATCH',
+        headers: { ...headers, Prefer: 'return=minimal' },
+        body: JSON.stringify(patch),
+      },
+    );
+    if (!patchRes.ok) return errorResponse('Unable to update partner client.', 500);
+
+    await appendDealerAuditLog({
+      actorUserId: admin.user.id,
+      actorEmail: admin.user.email,
+      action: 'partner_client_updated',
+      metadata: { partnerClientId, patch },
+    });
+
+    return jsonResponse({ success: true });
+  }
+
+  if (body.action === 'admin_link_dealer') {
+    const partnerClientId = (body.partnerClientId ?? '').trim();
+    const organisationId = (body.organisationId ?? '').trim();
+    const externalDealerId = (body.externalDealerId ?? '').trim();
+    if (!partnerClientId || !organisationId || !externalDealerId) {
+      return errorResponse(
+        'partnerClientId, organisationId, and externalDealerId are required.',
+        400,
+      );
+    }
+
+    const orgRes = await fetch(
+      `${cfg.supabaseUrl}/rest/v1/dealer_organisations?id=eq.${encodeURIComponent(organisationId)}&select=id,legal_name,verification_status&limit=1`,
+      { headers },
+    );
+    const orgs = orgRes.ok
+      ? ((await orgRes.json().catch(() => [])) as Array<{
+          id: string;
+          legal_name: string;
+          verification_status: string;
+        }>)
+      : [];
+    if (!orgs[0]) return errorResponse('Dealer organisation not found.', 404);
+    if (orgs[0].verification_status !== 'approved') {
+      return errorResponse(
+        `Cannot link dealership with verification status "${orgs[0].verification_status}". Approve dealership first.`,
+        409,
+      );
+    }
+
+    const insRes = await fetch(`${cfg.supabaseUrl}/rest/v1/integration_dealer_links`, {
+      method: 'POST',
+      headers: { ...headers, Prefer: 'return=representation' },
+      body: JSON.stringify({
+        partner_client_id: partnerClientId,
+        organisation_id: organisationId,
+        external_dealer_id: externalDealerId.slice(0, 120),
+        external_dealer_name: body.externalDealerName?.trim().slice(0, 160) || orgs[0].legal_name,
+        status: 'active',
+        connected_by_user_id: admin.user.id,
+        connected_via: 'admin_link',
+      }),
+    });
+
+    if (!insRes.ok) {
+      const errTxt = await insRes.text().catch(() => '');
+      return errorResponse(
+        `Unable to link dealership (${insRes.status}): ${errTxt.slice(0, 180)}`,
+        insRes.status === 409 ? 409 : 400,
+      );
+    }
+
+    const rows = (await insRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+    await appendDealerAuditLog({
+      organisationId,
+      actorUserId: admin.user.id,
+      actorEmail: admin.user.email,
+      action: 'partner_admin_linked',
+      reason: body.reason?.trim() || 'Linked approved dealership to partner client by admin.',
+      metadata: { partnerClientId, externalDealerId },
+    });
+
+    return jsonResponse({ success: true, link: rows[0] ?? null });
   }
 
   return errorResponse('Unsupported admin action.', 400);

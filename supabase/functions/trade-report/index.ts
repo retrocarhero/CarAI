@@ -3,6 +3,7 @@ import { getSupabaseServerConfig } from '../_shared/auth.ts';
 import {
   effectiveEndpointCostGbpPence,
   fetchPricingConfig,
+  isVerifiedInternalServiceKey,
   requireApprovedDealerMember,
 } from '../_shared/trade.ts';
 import { formatUkVrm, isValidUkVrm, normaliseVrm } from '../_shared/vrm.ts';
@@ -12,6 +13,9 @@ interface TradeReportRequest {
   vrm?: string;
   requestId?: string;
   reportId?: string;
+  /** Internal server-to-server delegation from `partner-api` (verified via x-internal-trade-key). */
+  internalOrganisationId?: string;
+  internalActorUserId?: string | null;
 }
 
 interface ProviderError {
@@ -106,16 +110,36 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return jsonResponse({ success: true, report: rows[0] });
   }
 
-  // Generate report requires owner, manager, or buyer role
-  const dealer = await requireApprovedDealerMember(req, ['owner', 'manager', 'buyer']);
-  if (!dealer.ok) return errorResponse(dealer.message, dealer.status);
+  // Generate report: authorise either an approved dealer JWT OR a verified internal partner-api call
+  let organisationId: string;
+  let actorUserId: string | null;
+
+  if (body.internalOrganisationId && isVerifiedInternalServiceKey(req)) {
+    const orgRes = await fetch(
+      `${cfg.supabaseUrl}/rest/v1/dealer_organisations?id=eq.${encodeURIComponent(body.internalOrganisationId)}&verification_status=eq.approved&select=id,applicant_user_id&limit=1`,
+      { headers },
+    );
+    const orgRows = orgRes.ok
+      ? ((await orgRes.json().catch(() => [])) as Array<{ id: string; applicant_user_id: string }>)
+      : [];
+    if (!orgRows[0]) {
+      return errorResponse('Linked dealership account is not approved.', 403);
+    }
+    organisationId = orgRows[0].id;
+    actorUserId = body.internalActorUserId ?? orgRows[0].applicant_user_id ?? null;
+  } else {
+    const dealer = await requireApprovedDealerMember(req, ['owner', 'manager', 'buyer']);
+    if (!dealer.ok) return errorResponse(dealer.message, dealer.status);
+    organisationId = dealer.organisation.id;
+    actorUserId = dealer.user.id;
+  }
 
   const normalised = normaliseVrm(body.vrm ?? '');
   if (!isValidUkVrm(normalised)) {
     return errorResponse('Enter a valid UK vehicle registration mark.', 400);
   }
   const formatted = formatUkVrm(normalised);
-  const requestId = (body.requestId ?? `${dealer.organisation.id}:${normalised}:${Date.now()}`).slice(
+  const requestId = (body.requestId ?? `${organisationId}:${normalised}:${Date.now()}`).slice(
     0,
     120,
   );
@@ -125,8 +149,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
     method: 'POST',
     headers,
     body: JSON.stringify({
-      p_organisation_id: dealer.organisation.id,
-      p_actor_user_id: dealer.user.id,
+      p_organisation_id: organisationId,
+      p_actor_user_id: actorUserId,
       p_vrm: normalised,
       p_request_id: requestId,
     }),
@@ -171,8 +195,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
     method: 'POST',
     headers: { ...headers, Prefer: 'return=representation' },
     body: JSON.stringify({
-      organisation_id: dealer.organisation.id,
-      created_by_user_id: dealer.user.id,
+      organisation_id: organisationId,
+      created_by_user_id: actorUserId,
       vrm: formatted,
       normalised_vrm: normalised,
       package_id: reserve.packageId ?? null,

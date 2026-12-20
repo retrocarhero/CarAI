@@ -5,9 +5,12 @@ import {
   Building2,
   CheckCircle2,
   Coins,
+  Copy,
   CreditCard,
   ExternalLink,
   FileText,
+  KeyRound,
+  Link2,
   Loader2,
   Lock,
   RefreshCw,
@@ -142,6 +145,26 @@ export const TradeDashboardPage: FC<{ affiliate?: AffiliateAttribution | null }>
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState<'buyer' | 'manager' | 'viewer'>('buyer');
 
+  // External partner integrations (e.g. DealShield)
+  const [integrations, setIntegrations] = useState<
+    Array<{
+      id: string;
+      partnerSlug: string;
+      partnerName: string;
+      externalDealerId: string;
+      externalDealerName: string | null;
+      status: string;
+      createdAt: string;
+    }>
+  >([]);
+  const [loadingIntegrations, setLoadingIntegrations] = useState(false);
+  const [creatingToken, setCreatingToken] = useState(false);
+  const [connectToken, setConnectToken] = useState<{
+    token: string;
+    expiresAt: string;
+  } | null>(null);
+  const [copiedToken, setCopiedToken] = useState(false);
+
   usePageMeta({
     title: 'Dealer Dashboard — Car AI for Trade',
     description: 'Manage your dealership vehicle reports, credits, team members, and invoices.',
@@ -172,6 +195,79 @@ export const TradeDashboardPage: FC<{ affiliate?: AffiliateAttribution | null }>
   useEffect(() => {
     if (user) void refresh();
   }, [user, refresh]);
+
+  const loadIntegrations = useCallback(async () => {
+    if (!user) return;
+    setLoadingIntegrations(true);
+    try {
+      const res = await invokeTradeFunction<{
+        integrations?: Array<{
+          id: string;
+          partnerSlug: string;
+          partnerName: string;
+          externalDealerId: string;
+          externalDealerName: string | null;
+          status: string;
+          createdAt: string;
+        }>;
+      }>('trade-account', { action: 'list_integrations' });
+      setIntegrations(res.integrations ?? []);
+    } catch {
+      // Fail quietly if partner integration migration has not been applied yet
+    } finally {
+      setLoadingIntegrations(false);
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (user && tab === 'profile') {
+      void loadIntegrations();
+    }
+  }, [user, tab, loadIntegrations]);
+
+  const handleGenerateConnectToken = async () => {
+    setCreatingToken(true);
+    setMessage(null);
+    setCopiedToken(false);
+    try {
+      const res = await invokeTradeFunction<{
+        connectToken: string;
+        expiresAt: string;
+      }>('trade-account', { action: 'create_integration_token' });
+      setConnectToken({ token: res.connectToken, expiresAt: res.expiresAt });
+    } catch (err) {
+      setMessage({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Unable to generate connect token.',
+      });
+    } finally {
+      setCreatingToken(false);
+    }
+  };
+
+  const handleCopyConnectToken = async () => {
+    if (!connectToken) return;
+    try {
+      await navigator.clipboard.writeText(connectToken.token);
+      setCopiedToken(true);
+    } catch {
+      setCopiedToken(false);
+    }
+  };
+
+  const handleRevokeIntegration = async (linkId: string) => {
+    setMessage(null);
+    try {
+      await invokeTradeFunction('trade-account', { action: 'revoke_integration', linkId });
+      setMessage({ tone: 'ok', text: 'External platform connection revoked.' });
+      await loadIntegrations();
+    } catch (err) {
+      setMessage({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Unable to revoke platform connection.',
+      });
+    }
+  };
 
   const params = new URLSearchParams(location.search);
   const submittedBanner = params.get('submitted') === '1';
@@ -957,32 +1053,141 @@ export const TradeDashboardPage: FC<{ affiliate?: AffiliateAttribution | null }>
           )}
 
           {tab === 'profile' && (
-            <div className="rounded-3xl border border-slate-200 bg-white p-6">
-              <h2 className="font-display text-lg font-extrabold text-slate-950">
-                Business profile &amp; verification
-              </h2>
-              <dl className="mt-4 grid gap-4 text-sm sm:grid-cols-2">
-                {[
-                  ['Legal name', org.legal_name],
-                  ['Trading name', org.trading_name || '—'],
-                  ['Structure', org.business_structure.replace(/_/g, ' ')],
-                  ['Company number', org.company_number || 'Not applicable (sole trader)'],
-                  ['VAT number', org.vat_number || '—'],
-                  ['Business email', org.business_email],
-                  ['Telephone', org.business_phone],
-                  ['Trading address', org.trading_address],
-                  ['Website', org.website_url || '—'],
-                  ['Stock listings', org.stock_listing_url || '—'],
-                ].map(([label, val]) => (
-                  <div key={label}>
-                    <dt className="text-xs font-semibold text-slate-500">{label}</dt>
-                    <dd className="mt-0.5 font-medium capitalize text-slate-900 break-words">
-                      {val}
-                    </dd>
+            <>
+              <div className="rounded-3xl border border-slate-200 bg-white p-6">
+                <h2 className="font-display text-lg font-extrabold text-slate-950">
+                  Business profile &amp; verification
+                </h2>
+                <dl className="mt-4 grid gap-4 text-sm sm:grid-cols-2">
+                  {[
+                    ['Legal name', org.legal_name],
+                    ['Trading name', org.trading_name || '—'],
+                    ['Structure', org.business_structure.replace(/_/g, ' ')],
+                    ['Company number', org.company_number || 'Not applicable (sole trader)'],
+                    ['VAT number', org.vat_number || '—'],
+                    ['Business email', org.business_email],
+                    ['Telephone', org.business_phone],
+                    ['Trading address', org.trading_address],
+                    ['Website', org.website_url || '—'],
+                    ['Stock listings', org.stock_listing_url || '—'],
+                  ].map(([label, val]) => (
+                    <div key={label}>
+                      <dt className="text-xs font-semibold text-slate-500">{label}</dt>
+                      <dd className="mt-0.5 font-medium capitalize text-slate-900 break-words">
+                        {val}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+
+              <div className="rounded-3xl border border-slate-200 bg-white p-6">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <Link2 className="h-4 w-4 text-[#0057FF]" />
+                      <h2 className="font-display text-lg font-extrabold text-slate-950">
+                        Connected software platforms
+                      </h2>
+                    </div>
+                    <p className="mt-1 max-w-2xl text-xs text-slate-500">
+                      Link this approved Car AI trade account to authorised dealership platforms
+                      such as DealShield. Car AI remains your single source of truth for credits,
+                      pricing, and billing.
+                    </p>
                   </div>
-                ))}
-              </dl>
-            </div>
+                  {canManage && isApproved && (
+                    <button
+                      type="button"
+                      disabled={creatingToken}
+                      onClick={() => void handleGenerateConnectToken()}
+                      className="inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-xl bg-[#0057FF] px-4 text-xs font-bold text-white hover:bg-[#0046D5] disabled:opacity-60"
+                    >
+                      {creatingToken ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <KeyRound className="h-3.5 w-3.5" />
+                      )}
+                      <span>Generate connect token</span>
+                    </button>
+                  )}
+                </div>
+
+                {connectToken && (
+                  <div className="mt-4 rounded-2xl border border-blue-200 bg-[#F2F6FF] p-4">
+                    <p className="text-xs font-bold text-slate-900">
+                      One-time Connect Token (valid until{' '}
+                      {new Date(connectToken.expiresAt).toLocaleTimeString('en-GB', {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                      )
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-slate-600">
+                      Paste this code into your DealShield (or partner platform) Car AI integration
+                      settings. It can only be used once and will not be shown again.
+                    </p>
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                      <code className="flex-1 break-all rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-950">
+                        {connectToken.token}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyConnectToken()}
+                        className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-slate-800 hover:bg-slate-50"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                        <span>{copiedToken ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="mt-5">
+                  {loadingIntegrations ? (
+                    <p className="text-xs text-slate-400">Checking connected platforms…</p>
+                  ) : integrations.length === 0 ? (
+                    <p className="text-xs text-slate-500">
+                      No external platforms connected yet.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-slate-100">
+                      {integrations.map((link) => (
+                        <div
+                          key={link.id}
+                          className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm"
+                        >
+                          <div>
+                            <p className="font-semibold text-slate-900">
+                              {link.partnerName}{' '}
+                              <span className="font-mono text-xs font-normal text-slate-500">
+                                ({link.partnerSlug})
+                              </span>
+                            </p>
+                            <p className="text-xs text-slate-500">
+                              External dealer ID:{' '}
+                              <span className="font-mono">{link.externalDealerId}</span> ·{' '}
+                              <span className="capitalize font-semibold">{link.status}</span> ·{' '}
+                              Connected {new Date(link.createdAt).toLocaleDateString('en-GB')}
+                            </p>
+                          </div>
+                          {canManage && link.status === 'active' && (
+                            <button
+                              type="button"
+                              onClick={() => void handleRevokeIntegration(link.id)}
+                              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-rose-200 px-3 text-xs font-bold text-rose-700 hover:bg-rose-50"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              <span>Disconnect</span>
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </>
           )}
         </div>
       </div>
