@@ -66,14 +66,31 @@ export async function fetchCloudReports(userId: string): Promise<ScanHistoryEntr
 }
 
 /**
+ * Returns true if the scan item contains mock, sample, or sandbox vehicle data
+ * that MUST NEVER be stored as a genuine customer report.
+ */
+export function isDemoOrSandboxItem(item: ScanBatchItem): boolean {
+  return Boolean(
+    item.candidate.source === 'demo' ||
+      item.vehicleData?.isDemoData ||
+      item.osintData?.isDemoData ||
+      item.provenanceData?.isDemoData ||
+      item.provenanceData?.sandboxMode ||
+      item.salvageData?.isDemoData ||
+      item.salvageData?.sandboxMode,
+  );
+}
+
+/**
  * Saves an immutable report snapshot to `public.user_reports` in Supabase.
- * Paid snapshots are append-only so historical reports remain reproducible for audits/disputes (#17).
+ * Paid snapshots are append-only and strictly reject demo/mock/sandbox data.
  */
 export async function saveCloudReportSnapshot(
   userId: string,
   item: ScanBatchItem,
 ): Promise<string | null> {
   if (!supabase || !userId) return null;
+  if (isDemoOrSandboxItem(item)) return null;
 
   const dvla = item.vehicleData?.dvla ?? null;
   const dvsa = item.vehicleData?.dvsa ?? null;

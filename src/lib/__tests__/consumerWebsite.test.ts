@@ -15,12 +15,23 @@ describe('Consumer Website Pricing Catalog', () => {
   });
 
   it('computes accurate per-report helper labels for bundles and subscriptions', () => {
-    const buyer = DEFAULT_REPORT_PACKAGES.find((p) => p.id === 'buyer_pass')!;
-    const trade = DEFAULT_REPORT_PACKAGES.find((p) => p.id === 'trade_pro')!;
-    expect(buyer.credits).toBe(3);
-    expect(formatPerReport(buyer)).toBe('£5 per report');
-    expect(trade.monthlyCap).toBe(40);
-    expect(formatPerReport(trade)).toBe('From £1.25 per report');
+    const bundle2 = DEFAULT_REPORT_PACKAGES.find((p) => p.id === 'bundle_2')!;
+    const bundle3 = DEFAULT_REPORT_PACKAGES.find((p) => p.id === 'bundle_3')!;
+    expect(bundle2.credits).toBe(2);
+    expect(formatPerReport(bundle2)).toBe('£16.99 per report');
+    expect(bundle3.credits).toBe(3);
+    expect(formatPerReport(bundle3)).toBe('£14.99 per report');
+    expect(
+      formatPerReport({
+        ...bundle3,
+        id: 'trade_pro',
+        planTier: 'trade_pro',
+        credits: 0,
+        monthlyCap: 40,
+        pricePence: 4999,
+        billingInterval: 'month',
+      }),
+    ).toBe('From £1.25 per report');
   });
 
   it('exposes accurate Check 1 / 2 / 3 car bundle totals and savings', () => {

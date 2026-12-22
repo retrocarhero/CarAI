@@ -36,12 +36,18 @@ export async function extractPlatesMock(
 
 export async function lookupVehicleMock(vrm: string): Promise<VehicleLookupResponse> {
   await sleep(420 + Math.floor(Math.random() * 260));
-  return getMockVehicleLookup(vrm);
+  return {
+    ...getMockVehicleLookup(vrm),
+    isDemoData: true,
+  };
 }
 
 export async function searchVehicleOsintMock(
   request: VehicleOsintRequest,
 ): Promise<VehicleOsintResponse> {
   await sleep(580 + Math.floor(Math.random() * 380));
-  return getMockVehicleOsint(request.vrm, Boolean(request.includeFullGuide));
+  return {
+    ...getMockVehicleOsint(request.vrm, Boolean(request.includeFullGuide)),
+    isDemoData: true,
+  };
 }

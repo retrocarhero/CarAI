@@ -127,6 +127,24 @@ export interface SourceError {
   retryable?: boolean;
 }
 
+export type SupplierCheckStatus =
+  | 'verified_clear'
+  | 'verified_adverse'
+  | 'partial'
+  | 'unavailable'
+  | 'supplier_timeout'
+  | 'invalid_response'
+  | 'not_performed';
+
+export interface SupplierProvenanceMeta {
+  provider: string;
+  endpoint: string;
+  retrievedAt: string;
+  sourceRef?: string | null;
+  cached: boolean;
+  schemaValid: boolean;
+}
+
 export interface VehicleLookupResponse {
   vrm: string;
   normalisedVrm: string;
@@ -134,6 +152,11 @@ export interface VehicleLookupResponse {
   dvsa: DvsaMotHistoryRecord | null;
   redFlags: RedFlagAlert[];
   errors: SourceError[];
+  checkStatuses?: {
+    dvla: SupplierCheckStatus;
+    dvsa: SupplierCheckStatus;
+  };
+  isDemoData?: boolean;
   fetchedAt: string;
 }
 
@@ -296,6 +319,7 @@ export interface VehicleOsintResponse {
     imagesFound: number;
   };
   errors: SourceError[];
+  isDemoData?: boolean;
   fetchedAt: string;
 }
 
@@ -319,8 +343,12 @@ export interface SalvageCheckResponse {
   cached: boolean;
   salvageFound: boolean;
   records: SalvageRecord[];
+  checkStatus?: SupplierCheckStatus;
+  provenanceMeta?: SupplierProvenanceMeta;
   checkedAt?: string;
   sandboxMode?: boolean;
+  isDemoData?: boolean;
+  creditRefunded?: boolean;
   error?: string;
 }
 
@@ -435,8 +463,22 @@ export interface VehicleProvenanceResponse {
   cached: boolean;
   sandboxMode?: boolean;
   sandboxBlockedRealPlate?: boolean;
+  isDemoData?: boolean;
   provenance: VehicleProvenanceData | null;
   valuation: VehicleValuationData | null;
+  checkStatuses?: {
+    finance: SupplierCheckStatus;
+    stolen: SupplierCheckStatus;
+    writeOff: SupplierCheckStatus;
+    scrapped: SupplierCheckStatus;
+    highRisk: SupplierCheckStatus;
+    valuation: SupplierCheckStatus;
+  };
+  provenanceMeta?: {
+    provenance?: SupplierProvenanceMeta;
+    valuation?: SupplierProvenanceMeta;
+  };
+  creditRefunded?: boolean;
   errors: string[];
   checkedAt?: string;
   error?: string;

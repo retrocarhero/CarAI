@@ -1,130 +1,95 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
-
-type CheckoutPlanId =
-  | 'buyer_pass'
-  | 'single_check'
-  | 'bundle_2'
-  | 'bundle_3'
-  | 'bundle_5'
-  | 'bundle_10'
-  | 'trade_pro';
+import {
+  checkUserRateLimit,
+  getSupabaseServerConfig,
+  logApiUsage,
+  requireAuthenticatedUser,
+  sanitizeClientError,
+} from '../_shared/auth.ts';
+import {
+  CONSUMER_PLAN_SPECS,
+  resolveSafeCheckoutRedirectUrl,
+  type ConsumerCheckoutPlanId,
+} from '../_shared/pricing.ts';
 
 interface CheckoutRequest {
-  plan: CheckoutPlanId;
+  plan: ConsumerCheckoutPlanId;
   successUrl?: string;
   cancelUrl?: string;
   affiliateCode?: string;
 }
 
-interface PlanSpec {
-  planTier: 'buyer_pass' | 'trade_pro';
-  mode: 'payment' | 'subscription';
-  credits: number;
-  priceEnvKey: string;
-  fallbackPriceEnvKey?: string;
-}
+async function resolveActiveAffiliateCode(rawCode: unknown): Promise<string> {
+  const clean = typeof rawCode === 'string' ? rawCode.trim().toUpperCase() : '';
+  if (!/^[A-Z0-9_-]{2,32}$/.test(clean)) return '';
 
-const PLAN_SPECS: Record<CheckoutPlanId, PlanSpec> = {
-  single_check: {
-    planTier: 'buyer_pass',
-    mode: 'payment',
-    credits: 1,
-    priceEnvKey: 'STRIPE_PRICE_SINGLE_CHECK',
-  },
-  buyer_pass: {
-    planTier: 'buyer_pass',
-    mode: 'payment',
-    credits: 3,
-    priceEnvKey: 'STRIPE_PRICE_BUYER_PASS',
-  },
-  bundle_2: {
-    planTier: 'buyer_pass',
-    mode: 'payment',
-    credits: 2,
-    priceEnvKey: 'STRIPE_PRICE_BUNDLE_2',
-  },
-  bundle_3: {
-    planTier: 'buyer_pass',
-    mode: 'payment',
-    credits: 3,
-    priceEnvKey: 'STRIPE_PRICE_BUNDLE_3',
-  },
-  bundle_5: {
-    planTier: 'buyer_pass',
-    mode: 'payment',
-    credits: 5,
-    priceEnvKey: 'STRIPE_PRICE_BUNDLE_5',
-  },
-  bundle_10: {
-    planTier: 'buyer_pass',
-    mode: 'payment',
-    credits: 10,
-    priceEnvKey: 'STRIPE_PRICE_BUNDLE_10',
-  },
-  trade_pro: {
-    planTier: 'trade_pro',
-    mode: 'subscription',
-    credits: 0,
-    priceEnvKey: 'STRIPE_PRICE_TRADE_PRO',
-  },
-};
+  const cfg = getSupabaseServerConfig();
+  if (!cfg?.serviceKey) return '';
 
-interface SupabaseAuthUser {
-  id?: string;
-  email?: string;
-}
-
-async function getAuthenticatedUser(req: Request): Promise<SupabaseAuthUser | null> {
-  const authHeader = req.headers.get('Authorization')?.trim();
-  if (!authHeader?.toLowerCase().startsWith('bearer ')) return null;
-
-  const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim().replace(/\/+$/, '');
-  const apiKey =
-    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() ||
-    Deno.env.get('SUPABASE_ANON_KEY')?.trim();
-  if (!supabaseUrl || !apiKey) return null;
-
-  const res = await fetch(`${supabaseUrl}/auth/v1/user`, {
-    method: 'GET',
-    headers: { Authorization: authHeader, apikey: apiKey },
-  });
-  if (!res.ok) return null;
-  const user = (await res.json().catch(() => null)) as SupabaseAuthUser | null;
-  return user?.id ? user : null;
+  try {
+    const res = await fetch(
+      `${cfg.supabaseUrl}/rest/v1/affiliates?select=code&code=eq.${encodeURIComponent(clean)}&status=eq.active&limit=1`,
+      {
+        headers: {
+          apikey: cfg.serviceKey,
+          Authorization: `Bearer ${cfg.serviceKey}`,
+        },
+      },
+    );
+    if (!res.ok) return '';
+    const rows = (await res.json().catch(() => [])) as Array<{ code?: string }>;
+    return rows[0]?.code === clean ? clean : '';
+  } catch {
+    return '';
+  }
 }
 
 /**
- * Creates a Stripe Checkout Session for Web users upgrading to Buyer Pass or Trade Pro.
- * Required Supabase Edge Function secrets:
- *  - STRIPE_SECRET_KEY (sk_test_... or sk_live_...)
- *  - STRIPE_PRICE_BUYER_PASS (price_...)
- *  - STRIPE_PRICE_TRADE_PRO (price_...)
+ * Hardened consumer Stripe Checkout session creator:
+ * - Authoritative server-side pricing & credit spec (`CONSUMER_PLAN_SPECS`).
+ * - Strict redirect origin allowlist (`resolveSafeCheckoutRedirectUrl`) preventing open redirects.
+ * - Fail-closed per-user rate limit (20/hr).
+ * - Server-validated active affiliate code (never allows discount stacking).
  */
 Deno.serve(async (req: Request): Promise<Response> => {
   const preflight = handleCorsPreflight(req);
   if (preflight) return preflight;
 
   if (req.method !== 'POST') {
-    return errorResponse('Method not allowed. Use POST.', 405);
+    return errorResponse('Method not allowed. Use POST.', 405, undefined, req);
   }
 
-  const user = await getAuthenticatedUser(req);
-  if (!user?.id) {
-    return errorResponse('Sign in first to upgrade your Car AI plan.', 401);
+  const startedAt = Date.now();
+  const auth = await requireAuthenticatedUser(req);
+  if (!auth.ok) {
+    return errorResponse('Sign in first to purchase a Car AI report bundle.', 401, undefined, req);
+  }
+  const user = auth.user;
+
+  const withinLimit = await checkUserRateLimit(user.id, 'billing-checkout', 20, { failClosed: true });
+  if (!withinLimit) {
+    return errorResponse(
+      'Too many checkout attempts. Please wait a few minutes before retrying.',
+      429,
+      undefined,
+      req,
+    );
   }
 
   let body: CheckoutRequest;
   try {
     body = (await req.json()) as CheckoutRequest;
   } catch {
-    return errorResponse('Invalid JSON request body.', 400);
+    return errorResponse('Invalid JSON request body.', 400, undefined, req);
   }
 
-  const spec = PLAN_SPECS[body.plan];
+  const spec = CONSUMER_PLAN_SPECS[body.plan];
   if (!spec) {
     return errorResponse(
-      'Specify plan as "single_check", "buyer_pass", "bundle_2", "bundle_3", "bundle_5", "bundle_10", or "trade_pro".',
+      'Specify a valid plan ("single_check", "bundle_2", "bundle_3", "buyer_pass", "bundle_5", "bundle_10", or "trade_pro").',
       400,
+      undefined,
+      req,
     );
   }
 
@@ -135,38 +100,45 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   if (!stripeSecret || !priceId) {
     return errorResponse(
-      `Stripe Checkout is not configured yet (missing ${
-        !stripeSecret ? 'STRIPE_SECRET_KEY' : spec.priceEnvKey
-      } in Supabase Edge Function secrets).`,
+      'Stripe Checkout is temporarily unavailable due to incomplete server payment configuration.',
       503,
+      undefined,
+      req,
     );
   }
 
-  const origin = req.headers.get('origin') || 'http://localhost:5173';
-  const successUrl =
-    body.successUrl?.startsWith('http')
-      ? body.successUrl
-      : `${origin}/?checkout=success&plan=${spec.planTier}`;
-  const cancelUrl =
-    body.cancelUrl?.startsWith('http') ? body.cancelUrl : `${origin}/?checkout=cancelled`;
+  const reqOrigin = req.headers.get('origin');
+  const successUrl = resolveSafeCheckoutRedirectUrl(
+    body.successUrl,
+    reqOrigin,
+    `/account?checkout=success&plan=${encodeURIComponent(spec.id)}`,
+  );
+  const cancelUrl = resolveSafeCheckoutRedirectUrl(
+    body.cancelUrl,
+    reqOrigin,
+    `/pricing?checkout=cancelled`,
+  );
+
+  // Verify affiliate code against active server-side affiliate registry
+  const verifiedAffiliate = await resolveActiveAffiliateCode(body.affiliateCode);
 
   const mode = spec.mode;
   const form = new URLSearchParams();
   form.set('mode', mode);
+  // Single promotion code supported cleanly inside Stripe without stacking
   form.set('allow_promotion_codes', 'true');
   form.set('line_items[0][price]', priceId);
   form.set('line_items[0][quantity]', '1');
   form.set('success_url', successUrl);
   form.set('cancel_url', cancelUrl);
   form.set('client_reference_id', user.id);
-  const rawAffiliate = typeof body.affiliateCode === 'string' ? body.affiliateCode.trim().toUpperCase() : '';
-  const safeAffiliate = /^[A-Z0-9_-]{2,32}$/.test(rawAffiliate) ? rawAffiliate : '';
 
   form.set('metadata[user_id]', user.id);
   form.set('metadata[plan_tier]', spec.planTier);
-  form.set('metadata[bundle_id]', body.plan);
-  if (safeAffiliate) {
-    form.set('metadata[affiliate_code]', safeAffiliate);
+  form.set('metadata[bundle_id]', spec.id);
+  form.set('metadata[expected_price_pence]', String(spec.pricePence));
+  if (verifiedAffiliate) {
+    form.set('metadata[affiliate_code]', verifiedAffiliate);
   }
   if (spec.credits > 0) {
     form.set('metadata[credits]', String(spec.credits));
@@ -174,8 +146,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
   if (mode === 'subscription') {
     form.set('subscription_data[metadata][user_id]', user.id);
     form.set('subscription_data[metadata][plan_tier]', spec.planTier);
-    if (safeAffiliate) {
-      form.set('subscription_data[metadata][affiliate_code]', safeAffiliate);
+    form.set('subscription_data[metadata][bundle_id]', spec.id);
+    if (verifiedAffiliate) {
+      form.set('subscription_data[metadata][affiliate_code]', verifiedAffiliate);
     }
   }
   if (user.email) {
@@ -197,16 +170,34 @@ Deno.serve(async (req: Request): Promise<Response> => {
     error?: { message?: string };
   } | null;
 
+  await logApiUsage({
+    userId: user.id,
+    functionName: 'billing-checkout',
+    provider: 'stripe',
+    statusCode: stripeRes.ok ? 200 : stripeRes.status,
+    latencyMs: Date.now() - startedAt,
+    estCostPence: 0,
+  });
+
   if (!stripeRes.ok || !payload?.url) {
     return errorResponse(
-      payload?.error?.message || `Stripe returned HTTP ${stripeRes.status}`,
+      sanitizeClientError(
+        payload?.error?.message,
+        'Unable to create Stripe Checkout session right now.',
+      ),
       502,
+      undefined,
+      req,
     );
   }
 
-  return jsonResponse({
-    success: true,
-    sessionId: payload.id,
-    url: payload.url,
-  });
+  return jsonResponse(
+    {
+      success: true,
+      sessionId: payload.id,
+      url: payload.url,
+    },
+    200,
+    req,
+  );
 });

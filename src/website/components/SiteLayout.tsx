@@ -52,6 +52,7 @@ export const SiteLayout: FC<SiteLayoutProps> = ({
               at checkout.
             </span>
           )}
+          <span className="ml-2 text-blue-100/90">(Partner referral link)</span>
         </div>
       )}
 

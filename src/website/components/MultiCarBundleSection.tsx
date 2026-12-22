@@ -190,6 +190,12 @@ export const MultiCarBundleSection: FC<MultiCarBundleSectionProps> = ({
               <ShieldCheck className="h-3.5 w-3.5 text-[#0057FF]" />
               <span>Secure Stripe checkout · Promo codes supported</span>
             </p>
+            <p className="text-center text-[10px] leading-snug text-slate-400">
+              Instant digital report delivery; failed supplier checks auto-refund credits.{' '}
+              <Link to="/terms" className="underline hover:text-slate-600">
+                Terms &amp; cancellation
+              </Link>
+            </p>
           </div>
         </div>
       </div>

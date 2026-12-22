@@ -1,4 +1,5 @@
 const AUTH_TIMEOUT_MS = 5_000;
+const DB_GUARD_TIMEOUT_MS = 5_000;
 
 export interface AuthenticatedSupabaseUser {
   id: string;
@@ -10,16 +11,46 @@ export type AuthCheckResult =
   | { ok: true; user: AuthenticatedSupabaseUser }
   | { ok: false; status: 401; message: string };
 
+export interface SpendCapCheckResult {
+  allowed: boolean;
+  paused?: boolean;
+  capExceeded?: boolean;
+  alertTriggered?: boolean;
+  todaySpendPence?: number;
+  dailyCapPence?: number;
+  reason?: string;
+}
+
+function readDenoEnv(name: string): string | undefined {
+  const denoGlobal = (globalThis as unknown as {
+    Deno?: { env?: { get: (k: string) => string | undefined } };
+  }).Deno;
+  return denoGlobal?.env?.get(name);
+}
+
 export function getSupabaseServerConfig(): {
   supabaseUrl: string;
   serviceKey: string;
   anonKey: string;
 } | null {
-  const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim().replace(/\/+$/, '') ?? '';
-  const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() ?? '';
-  const anonKey = Deno.env.get('SUPABASE_ANON_KEY')?.trim() ?? '';
+  const supabaseUrl = readDenoEnv('SUPABASE_URL')?.trim().replace(/\/+$/, '') ?? '';
+  const serviceKey = readDenoEnv('SUPABASE_SERVICE_ROLE_KEY')?.trim() ?? '';
+  const anonKey = readDenoEnv('SUPABASE_ANON_KEY')?.trim() ?? '';
   if (!supabaseUrl || (!serviceKey && !anonKey)) return null;
   return { supabaseUrl, serviceKey, anonKey };
+}
+
+/**
+ * Strips potential credentials, tokens, or internal URLs from error strings
+ * before returning messages to external callers.
+ */
+export function sanitizeClientError(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  const cleaned = raw
+    .replace(/(sk_(?:live|test)_[A-Za-z0-9]+|rk_(?:live|test)_[A-Za-z0-9]+|whsec_[A-Za-z0-9]+|cai_pk_[A-Za-z0-9_]+|sbp_[A-Za-z0-9]+|sb_secret_[A-Za-z0-9_]+|eyJ[A-Za-z0-9._-]+)/g, '[REDACTED]')
+    .replace(/key=[^&\s]+/gi, 'key=[REDACTED]')
+    .trim();
+  return cleaned.slice(0, 240) || fallback;
 }
 
 /**
@@ -96,19 +127,26 @@ export async function requireAuthenticatedUser(req: Request): Promise<AuthCheckR
 
 /**
  * Enforces a per-user hourly sliding-window rate limit via Postgres RPC `check_user_rate_limit`.
- * Fails open only if the `api_usage_logs` migration has not been applied yet.
+ * Fails CLOSED by default (`failClosed = true`) so database/RPC outages never allow
+ * unbounded supplier API spend or abuse.
  */
 export async function checkUserRateLimit(
   userId: string,
   functionName: string,
   limitPerHour: number,
+  options?: { failClosed?: boolean },
 ): Promise<boolean> {
+  const failClosed = options?.failClosed !== false;
   const cfg = getSupabaseServerConfig();
-  if (!cfg?.serviceKey) return true;
+  if (!cfg?.serviceKey) return !failClosed;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DB_GUARD_TIMEOUT_MS);
 
   try {
     const res = await fetch(`${cfg.supabaseUrl}/rest/v1/rpc/check_user_rate_limit`, {
       method: 'POST',
+      signal: controller.signal,
       headers: {
         apikey: cfg.serviceKey,
         Authorization: `Bearer ${cfg.serviceKey}`,
@@ -120,11 +158,14 @@ export async function checkUserRateLimit(
         p_limit_per_hour: limitPerHour,
       }),
     });
-    if (!res.ok) return true;
-    const allowed = (await res.json().catch(() => true)) as boolean;
-    return allowed !== false;
+    if (!res.ok) return !failClosed;
+    const allowed = (await res.json().catch(() => null)) as boolean | null;
+    if (typeof allowed !== 'boolean') return !failClosed;
+    return allowed;
   } catch {
-    return true;
+    return !failClosed;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -149,20 +190,26 @@ export async function hashClientIp(req: Request): Promise<string> {
 }
 
 /**
- * Enforces an hourly sliding-window rate limit for unauthenticated public single-plate
- * free DVLA/DVSA lookups via Postgres RPC `check_public_rate_limit`.
+ * Enforces an hourly sliding-window rate limit for unauthenticated public lookups
+ * via Postgres RPC `check_public_rate_limit`. Fails CLOSED by default to block bot floods.
  */
 export async function checkPublicRateLimit(
   ipHash: string,
   functionName: string,
   limitPerHour: number,
+  options?: { failClosed?: boolean },
 ): Promise<boolean> {
+  const failClosed = options?.failClosed !== false;
   const cfg = getSupabaseServerConfig();
-  if (!cfg?.serviceKey) return true;
+  if (!cfg?.serviceKey) return !failClosed;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DB_GUARD_TIMEOUT_MS);
 
   try {
     const res = await fetch(`${cfg.supabaseUrl}/rest/v1/rpc/check_public_rate_limit`, {
       method: 'POST',
+      signal: controller.signal,
       headers: {
         apikey: cfg.serviceKey,
         Authorization: `Bearer ${cfg.serviceKey}`,
@@ -174,11 +221,78 @@ export async function checkPublicRateLimit(
         p_limit_per_hour: limitPerHour,
       }),
     });
-    if (!res.ok) return true;
-    const allowed = (await res.json().catch(() => true)) as boolean;
-    return allowed !== false;
+    if (!res.ok) return !failClosed;
+    const allowed = (await res.json().catch(() => null)) as boolean | null;
+    if (typeof allowed !== 'boolean') return !failClosed;
+    return allowed;
   } catch {
-    return true;
+    return !failClosed;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Checks the global daily operational supplier spend ceiling (`operational_spend_controls`)
+ * before firing chargeable supplier API calls. Fails CLOSED if the DB guard is unreachable.
+ */
+export async function checkOperationalSpendCap(
+  additionalPence: number,
+): Promise<SpendCapCheckResult> {
+  const cfg = getSupabaseServerConfig();
+  if (!cfg?.serviceKey) {
+    return {
+      allowed: false,
+      reason: 'Operational spend protection is unavailable; paid supplier request blocked.',
+    };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DB_GUARD_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(`${cfg.supabaseUrl}/rest/v1/rpc/check_operational_spend_cap`, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        apikey: cfg.serviceKey,
+        Authorization: `Bearer ${cfg.serviceKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        p_additional_pence: Math.max(0, additionalPence),
+      }),
+    });
+
+    if (!res.ok) {
+      return {
+        allowed: false,
+        reason: 'Unable to verify operational supplier spend limit right now. Please retry shortly.',
+      };
+    }
+
+    const parsed = (await res.json().catch(() => null)) as SpendCapCheckResult | null;
+    if (!parsed || typeof parsed.allowed !== 'boolean') {
+      return {
+        allowed: false,
+        reason: 'Invalid spend protection response; paid supplier request blocked.',
+      };
+    }
+
+    if (parsed.alertTriggered) {
+      console.warn(
+        `[spend-guard] Daily supplier spend alert: ${parsed.todaySpendPence ?? 0}p / ${parsed.dailyCapPence ?? 0}p`,
+      );
+    }
+
+    return parsed;
+  } catch {
+    return {
+      allowed: false,
+      reason: 'Operational spend protection timed out; paid supplier request blocked.',
+    };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -226,4 +340,3 @@ export async function logApiUsage(entry: {
     // Non-blocking telemetry
   }
 }
-

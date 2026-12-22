@@ -1,14 +1,21 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
 import {
+  checkOperationalSpendCap,
   checkUserRateLimit,
   getSupabaseServerConfig,
   logApiUsage,
   requireAuthenticatedUser,
+  sanitizeClientError,
 } from '../_shared/auth.ts';
 import {
-  checkVehiclePaidAccess,
-  commitVehicleCreditUnlock,
+  commitVehiclePaidCredit,
+  releaseVehiclePaidCredit,
+  reserveVehiclePaidCredit,
 } from '../_shared/entitlements.ts';
+import {
+  buildExperianCheckStatuses,
+  validateExperianAutoCheckPayload,
+} from '../_shared/supplierStatus.ts';
 import { verifyInternalTradeReportCall } from '../_shared/trade.ts';
 import type {
   ProvenanceColourChange,
@@ -18,6 +25,7 @@ import type {
   ProvenancePlateTransfer,
   ProvenanceStolenItem,
   ProvenanceWriteOffItem,
+  SupplierCheckStatus,
   VehicleProvenanceData,
   VehicleProvenanceRequest,
   VehicleProvenanceResponse,
@@ -26,11 +34,12 @@ import type {
 
 const DEFAULT_ONE_AUTO_API_BASE_URL = 'https://api.oneautoapi.com';
 const SANDBOX_TEST_VRMS = new Set(['AB21ABC']);
-// Short 15-minute same-session dedup ONLY — NEVER serve 7-day stale Finance/Stolen markers (#10)!
+// Short 15-minute same-session dedup ONLY — NEVER serve multi-day stale Finance/Stolen markers!
 const LIVE_DEDUP_TTL_MS = 15 * 60 * 1000;
 const ONE_AUTO_TIMEOUT_MS = 15_000;
 const DEFAULT_VALUATION_MILEAGE = 45_000;
 const RATE_LIMIT_PER_HOUR = 60;
+const PROVENANCE_EST_COST_PENCE = 195;
 
 interface ProvenanceCacheRow {
   vrm: string;
@@ -67,7 +76,9 @@ function asCleanNumber(val: unknown): number | null {
 
 function asArray(val: unknown): Array<Record<string, unknown>> {
   if (!Array.isArray(val)) return [];
-  return val.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'));
+  return val.filter((item): item is Record<string, unknown> =>
+    Boolean(item && typeof item === 'object'),
+  );
 }
 
 async function readCache(vrm: string): Promise<ProvenanceCacheRow | null> {
@@ -237,7 +248,12 @@ function mapExperianAutoCheck(result: Record<string, unknown>): VehicleProvenanc
 async function fetchOneAutoJson(
   url: string,
   apiKey: string,
-): Promise<{ ok: boolean; status: number; payload: Record<string, unknown> | null }> {
+): Promise<{
+  ok: boolean;
+  status: number;
+  timedOut: boolean;
+  payload: Record<string, unknown> | null;
+}> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ONE_AUTO_TIMEOUT_MS);
 
@@ -251,7 +267,10 @@ async function fetchOneAutoJson(
       },
     });
     const payload = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-    return { ok: res.ok, status: res.status, payload };
+    return { ok: res.ok, status: res.status, timedOut: false, payload };
+  } catch (err) {
+    const timedOut = err instanceof DOMException && err.name === 'AbortError';
+    return { ok: false, status: timedOut ? 504 : 502, timedOut, payload: null };
   } finally {
     clearTimeout(timer);
   }
@@ -265,7 +284,10 @@ function extractOneAutoError(payload: Record<string, unknown> | null, status: nu
   const nestedErr = asCleanString(resultObj?.error);
   const msg = asCleanString(payload?.message);
   const topErr = asCleanString(payload?.error);
-  return nestedErr ?? msg ?? topErr ?? `One Auto API returned HTTP ${status}`;
+  return sanitizeClientError(
+    nestedErr ?? msg ?? topErr,
+    `One Auto API returned HTTP ${status}`,
+  );
 }
 
 Deno.serve(async (req: Request): Promise<Response> => {
@@ -273,7 +295,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
   if (preflight) return preflight;
 
   if (req.method !== 'POST') {
-    return errorResponse('Method not allowed. Use POST.', 405);
+    return errorResponse('Method not allowed. Use POST.', 405, undefined, req);
   }
 
   const startedAt = Date.now();
@@ -284,16 +306,16 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const baseUrl = rawBaseUrl.replace(/\/(carguide|experian|autotrader|brego)\/.*$/i, '');
   const isSandboxMode = baseUrl.toLowerCase().includes('sandbox.oneautoapi.com');
 
-  let body: VehicleProvenanceRequest;
+  let body: VehicleProvenanceRequest & { requestId?: string };
   try {
-    body = (await req.json()) as VehicleProvenanceRequest;
+    body = (await req.json()) as VehicleProvenanceRequest & { requestId?: string };
   } catch {
-    return errorResponse('Invalid JSON request body.', 400);
+    return errorResponse('Invalid JSON request body.', 400, undefined, req);
   }
 
   const vrm = normalizeVrm(body.vrm ?? '');
   if (!/^[A-Z0-9]{2,8}$/.test(vrm)) {
-    return errorResponse('Provide a valid UK vehicle registration mark (vrm).', 400);
+    return errorResponse('Provide a valid UK vehicle registration mark (vrm).', 400, undefined, req);
   }
 
   const hasExplicitMileage =
@@ -312,55 +334,131 @@ Deno.serve(async (req: Request): Promise<Response> => {
       ? Math.round(body.yearOfManufacture)
       : undefined;
 
-  // Sandbox safeguard: block fictional Experian/AutoTrader data on real plates
-  if (isSandboxMode && !SANDBOX_TEST_VRMS.has(vrm)) {
-    return jsonResponse({
-      success: true,
-      vrm,
-      cached: false,
-      sandboxMode: true,
-      sandboxBlockedRealPlate: true,
-      provenance: null,
-      valuation: null,
-      errors: [],
-      checkedAt: new Date().toISOString(),
-    } satisfies VehicleProvenanceResponse);
-  }
-
-  // Unified authentication, rate limit & paid credit verification (Production)
+  // Authentication is ALWAYS enforced (even in sandbox mode)
   let authedUserId: string | null = null;
-  let requiresCreditCommit = false;
+  let reservationId: number | null = null;
+  let sharedReservation = false;
 
-  if (!isSandboxMode) {
-    const internalTrade = await verifyInternalTradeReportCall(req, vrm);
-    if (internalTrade.ok) {
-      authedUserId = internalTrade.userId;
-      requiresCreditCommit = false;
-    } else {
-      const auth = await requireAuthenticatedUser(req);
-      if (!auth.ok) {
-        return jsonResponse({ success: false, error: auth.message }, auth.status);
-      }
-      authedUserId = auth.user.id;
+  const internalTrade = await verifyInternalTradeReportCall(req, vrm);
+  if (internalTrade.ok) {
+    authedUserId = internalTrade.userId;
+  } else {
+    const auth = await requireAuthenticatedUser(req);
+    if (!auth.ok) {
+      return jsonResponse({ success: false, error: auth.message }, auth.status, req);
+    }
+    authedUserId = auth.user.id;
 
-      const withinLimit = await checkUserRateLimit(
-        authedUserId,
-        'vehicle-provenance',
-        RATE_LIMIT_PER_HOUR,
+    // Fail-closed rate limit
+    const withinLimit = await checkUserRateLimit(
+      authedUserId,
+      'vehicle-provenance',
+      RATE_LIMIT_PER_HOUR,
+      { failClosed: true },
+    );
+    if (!withinLimit) {
+      return errorResponse(
+        'Hourly provenance lookup rate limit exceeded or rate limiter unavailable. Please retry later.',
+        429,
+        undefined,
+        req,
       );
-      if (!withinLimit) {
-        return errorResponse('Hourly provenance lookup rate limit exceeded. Please retry later.', 429);
-      }
+    }
 
-      const access = await checkVehiclePaidAccess(auth.user, vrm);
-      if (!access.allowed) {
-        return jsonResponse({ success: false, error: access.reason }, 403);
+    // Sandbox safeguard: block fictional Experian/AutoTrader data on real plates & mark not_performed
+    if (isSandboxMode && !SANDBOX_TEST_VRMS.has(vrm)) {
+      return jsonResponse(
+        {
+          success: true,
+          vrm,
+          cached: false,
+          sandboxMode: true,
+          sandboxBlockedRealPlate: true,
+          provenance: null,
+          valuation: null,
+          checkStatuses: {
+            finance: 'not_performed',
+            stolen: 'not_performed',
+            writeOff: 'not_performed',
+            scrapped: 'not_performed',
+            highRisk: 'not_performed',
+            valuation: 'not_performed',
+          },
+          errors: [],
+          checkedAt: new Date().toISOString(),
+        } satisfies VehicleProvenanceResponse,
+        200,
+        req,
+      );
+    }
+
+    // Atomic fail-closed credit reservation BEFORE firing chargeable supplier calls
+    if (!isSandboxMode) {
+      const idempotencyKey =
+        req.headers.get('x-idempotency-key')?.trim() ||
+        body.requestId?.trim() ||
+        null;
+      const reservation = await reserveVehiclePaidCredit(auth.user, vrm, {
+        requestId: idempotencyKey,
+        operation: 'vehicle-provenance',
+      });
+      if (!reservation.allowed) {
+        return jsonResponse(
+          {
+            success: false,
+            error: reservation.reason,
+            checkStatuses: {
+              finance: 'not_performed',
+              stolen: 'not_performed',
+              writeOff: 'not_performed',
+              scrapped: 'not_performed',
+              highRisk: 'not_performed',
+              valuation: 'not_performed',
+            },
+          },
+          reservation.statusCode,
+          req,
+        );
       }
-      requiresCreditCommit = access.requiresCreditCommit;
+      reservationId = reservation.reservationId;
+      sharedReservation = reservation.sharedReservation;
     }
   }
 
-  // Short 15-min dedup cache only (prevents accidental double-clicks; never serves 7-day stale Finance/Stolen!)
+  const safeReleaseReservation = async (reason: string): Promise<boolean> => {
+    if (reservationId !== null && !sharedReservation) {
+      return await releaseVehiclePaidCredit(reservationId, reason);
+    }
+    return false;
+  };
+
+  if (isSandboxMode && !SANDBOX_TEST_VRMS.has(vrm)) {
+    return jsonResponse(
+      {
+        success: true,
+        vrm,
+        cached: false,
+        sandboxMode: true,
+        sandboxBlockedRealPlate: true,
+        provenance: null,
+        valuation: null,
+        checkStatuses: {
+          finance: 'not_performed',
+          stolen: 'not_performed',
+          writeOff: 'not_performed',
+          scrapped: 'not_performed',
+          highRisk: 'not_performed',
+          valuation: 'not_performed',
+        },
+        errors: [],
+        checkedAt: new Date().toISOString(),
+      } satisfies VehicleProvenanceResponse,
+      200,
+      req,
+    );
+  }
+
+  // Short 15-min dedup cache only (prevents accidental double-clicks; never serves multi-day stale Finance/Stolen!)
   if (!isSandboxMode && !body.forceLive) {
     const cachedRow = await readCache(vrm);
     if (cachedRow) {
@@ -380,31 +478,107 @@ Deno.serve(async (req: Request): Promise<Response> => {
         mileageDiff <= 500;
 
       if (isFreshDedup && cachedRow.provenance) {
-        if (requiresCreditCommit && authedUserId) {
-          await commitVehicleCreditUnlock(authedUserId, vrm, {
+        if (reservationId !== null) {
+          const commitRes = await commitVehiclePaidCredit(reservationId, {
             vin: cachedRow.vin,
             make: cleanMake ?? cachedRow.make,
             year: cleanYear ?? cachedRow.year_of_manufacture,
           });
+          if (!commitRes.ok) {
+            await safeReleaseReservation('commit_failed_cache');
+            return errorResponse('Unable to finalise report unlock. Please retry.', 503, undefined, req);
+          }
         }
-        return jsonResponse({
-          success: true,
-          vrm,
-          cached: true,
-          provenance: cachedRow.provenance,
-          valuation: cachedRow.valuation
-            ? { ...cachedRow.valuation, mileageAssumed }
-            : null,
-          errors: [],
-          checkedAt: cachedRow.checked_at,
-        } satisfies VehicleProvenanceResponse);
+        const p = cachedRow.provenance;
+        return jsonResponse(
+          {
+            success: true,
+            vrm,
+            cached: true,
+            provenance: p,
+            valuation: cachedRow.valuation
+              ? { ...cachedRow.valuation, mileageAssumed }
+              : null,
+            checkStatuses: {
+              finance: p.financeCount > 0 ? 'verified_adverse' : 'verified_clear',
+              stolen: p.stolenCount > 0 ? 'verified_adverse' : 'verified_clear',
+              writeOff: p.writeOffCount > 0 ? 'verified_adverse' : 'verified_clear',
+              scrapped: p.isScrapped || p.certificateOfDestructionIssued ? 'verified_adverse' : 'verified_clear',
+              highRisk: p.highRiskCount > 0 ? 'verified_adverse' : 'verified_clear',
+              valuation: cachedRow.valuation ? 'verified_clear' : 'unavailable',
+            },
+            provenanceMeta: {
+              provenance: {
+                provider: 'One Auto API — Experian AutoCheck',
+                endpoint: 'experian/autocheck/v3',
+                retrievedAt: cachedRow.checked_at,
+                sourceRef: p.vin ? `vin:${p.vin}` : `vrm:${vrm}`,
+                cached: true,
+                schemaValid: true,
+              },
+              ...(cachedRow.valuation
+                ? {
+                    valuation: {
+                      provider: `One Auto API — ${cachedRow.valuation.provider}`,
+                      endpoint:
+                        cachedRow.valuation.provider === 'Brego'
+                          ? 'brego/valuationfromvrm/v2'
+                          : 'autotrader/valuationfromvrm/v2',
+                      retrievedAt: cachedRow.checked_at,
+                      sourceRef: `vrm:${vrm}`,
+                      cached: true,
+                      schemaValid: true,
+                    },
+                  }
+                : {}),
+            },
+            errors: [],
+            checkedAt: cachedRow.checked_at,
+          } satisfies VehicleProvenanceResponse,
+          200,
+          req,
+        );
       }
+    }
+
+    // Operational spend circuit-breaker BEFORE firing paid One Auto API calls
+    const spendGuard = await checkOperationalSpendCap(PROVENANCE_EST_COST_PENCE);
+    if (!spendGuard.allowed) {
+      const refunded = await safeReleaseReservation('operational_spend_cap');
+      return jsonResponse(
+        {
+          success: false,
+          vrm,
+          cached: false,
+          provenance: null,
+          valuation: null,
+          checkStatuses: {
+            finance: 'unavailable',
+            stolen: 'unavailable',
+            writeOff: 'unavailable',
+            scrapped: 'unavailable',
+            highRisk: 'unavailable',
+            valuation: 'unavailable',
+          },
+          creditRefunded: refunded,
+          errors: [spendGuard.reason || 'Daily operational supplier spend cap reached.'],
+          error: spendGuard.reason || 'Paid provenance lookups are temporarily paused. No credit was deducted.',
+        } satisfies VehicleProvenanceResponse,
+        503,
+        req,
+      );
     }
   }
 
   const oneAutoApiKey = Deno.env.get('ONE_AUTO_API_KEY')?.trim().replace(/^["']|["']$/g, '');
   if (!oneAutoApiKey) {
-    return errorResponse('Server misconfiguration: ONE_AUTO_API_KEY is not set.', 500);
+    await safeReleaseReservation('missing_one_auto_api_key');
+    return errorResponse(
+      'Server misconfiguration: live provenance supplier credentials are not configured.',
+      503,
+      undefined,
+      req,
+    );
   }
 
   const preferBrego = body.valuationProvider === 'brego';
@@ -413,86 +587,103 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const autoTraderUrl = `${baseUrl}/autotrader/valuationfromvrm/v2?vehicle_registration_mark=${encodeURIComponent(vrm)}&current_mileage=${mileageUsed}`;
   const primaryValuationUrl = preferBrego ? bregoUrl : autoTraderUrl;
 
-  const [autoCheckSettled, valuationSettled] = await Promise.allSettled([
+  const [autoCheckRes, valuationRes] = await Promise.all([
     fetchOneAutoJson(autoCheckUrl, oneAutoApiKey),
     fetchOneAutoJson(primaryValuationUrl, oneAutoApiKey),
   ]);
 
   const errors: string[] = [];
   let provenance: VehicleProvenanceData | null = null;
-  let rawProvenance: unknown = null;
-  let valuation: VehicleValuationData | null = null;
-  let rawValuation: unknown = null;
+  let rawProvenanceResultObj: Record<string, unknown> | null = null;
+  let provenanceFailureStatus: SupplierCheckStatus = 'unavailable';
+  const rawProvenance: unknown = autoCheckRes.payload;
 
-  if (autoCheckSettled.status === 'fulfilled') {
-    const { ok, status, payload } = autoCheckSettled.value;
-    rawProvenance = payload;
-    const resultObj =
-      payload?.result && typeof payload.result === 'object'
-        ? (payload.result as Record<string, unknown>)
-        : null;
-    if (ok && payload?.success && resultObj) {
-      provenance = mapExperianAutoCheck(resultObj);
-    } else {
-      errors.push(`Experian AutoCheck: ${extractOneAutoError(payload, status)}`);
-    }
+  if (autoCheckRes.timedOut) {
+    provenanceFailureStatus = 'supplier_timeout';
+    errors.push('Experian AutoCheck: Supplier request timed out.');
+  } else if (!autoCheckRes.ok) {
+    provenanceFailureStatus = 'unavailable';
+    errors.push(`Experian AutoCheck: ${extractOneAutoError(autoCheckRes.payload, autoCheckRes.status)}`);
   } else {
-    errors.push(
-      `Experian AutoCheck: ${
-        autoCheckSettled.reason instanceof Error
-          ? autoCheckSettled.reason.message
-          : 'Request failed'
-      }`,
-    );
+    const validation = validateExperianAutoCheckPayload(autoCheckRes.payload);
+    if (validation.valid && autoCheckRes.payload?.result && typeof autoCheckRes.payload.result === 'object') {
+      rawProvenanceResultObj = autoCheckRes.payload.result as Record<string, unknown>;
+      provenance = mapExperianAutoCheck(rawProvenanceResultObj);
+    } else {
+      provenanceFailureStatus = validation.status;
+      errors.push(`Experian AutoCheck: ${validation.reason || 'Invalid supplier payload.'}`);
+    }
   }
 
-  if (valuationSettled.status === 'fulfilled') {
-    const { ok, status, payload } = valuationSettled.value;
-    rawValuation = payload;
+  let valuation: VehicleValuationData | null = null;
+  let rawValuation: unknown = valuationRes.payload;
+  let valuationStatus: SupplierCheckStatus = 'unavailable';
+
+  if (valuationRes.timedOut) {
+    valuationStatus = 'supplier_timeout';
+    errors.push('Valuation: Supplier request timed out.');
+  } else if (valuationRes.ok) {
+    const payload = valuationRes.payload;
     const resultObj =
       payload?.result && typeof payload.result === 'object'
         ? (payload.result as Record<string, unknown>)
         : null;
     if (preferBrego) {
-      if (ok && payload?.success && resultObj) {
+      if (payload?.success === true && resultObj) {
         const retailAvg = asCleanNumber(resultObj.retail_average_valuation);
         const tradeAvg = asCleanNumber(resultObj.trade_average_valuation);
+        if (retailAvg !== null || tradeAvg !== null) {
+          valuation = {
+            provider: 'Brego',
+            vehicleDesc: null,
+            mileageUsed,
+            mileageAssumed,
+            retailValuation: retailAvg,
+            privateValuation:
+              retailAvg && tradeAvg ? Math.round((retailAvg + tradeAvg) / 2) : null,
+            partExchangeValuation: asCleanNumber(resultObj.trade_low_valuation) ?? tradeAvg,
+            tradeValuation: tradeAvg,
+          };
+          valuationStatus = 'verified_clear';
+        } else {
+          valuationStatus = 'invalid_response';
+          errors.push('Brego Valuation: Supplier returned no valuation figures.');
+        }
+      } else {
+        valuationStatus = 'invalid_response';
+        errors.push(`Brego Valuation: ${extractOneAutoError(payload, valuationRes.status)}`);
+      }
+    } else if (payload?.success === true && resultObj) {
+      const retailVal = asCleanNumber(resultObj.retail_valuation);
+      const privateVal = asCleanNumber(resultObj.private_valuation);
+      const tradeVal = asCleanNumber(resultObj.trade_valuation);
+      if (retailVal !== null || privateVal !== null || tradeVal !== null) {
         valuation = {
-          provider: 'Brego',
-          vehicleDesc: null,
+          provider: 'Auto Trader',
+          vehicleDesc: asCleanString(resultObj.vehicle_desc),
           mileageUsed,
           mileageAssumed,
-          retailValuation: retailAvg,
-          privateValuation:
-            retailAvg && tradeAvg ? Math.round((retailAvg + tradeAvg) / 2) : null,
-          partExchangeValuation: asCleanNumber(resultObj.trade_low_valuation) ?? tradeAvg,
-          tradeValuation: tradeAvg,
+          retailValuation: retailVal,
+          privateValuation: privateVal,
+          partExchangeValuation: asCleanNumber(resultObj.part_exchange_valuation),
+          tradeValuation: tradeVal,
         };
+        valuationStatus = 'verified_clear';
       } else {
-        errors.push(`Brego Valuation: ${extractOneAutoError(payload, status)}`);
+        valuationStatus = 'invalid_response';
+        errors.push('Auto Trader Valuation: Supplier returned no valuation figures.');
       }
-    } else if (ok && payload?.success && resultObj) {
-      valuation = {
-        provider: 'Auto Trader',
-        vehicleDesc: asCleanString(resultObj.vehicle_desc),
-        mileageUsed,
-        mileageAssumed,
-        retailValuation: asCleanNumber(resultObj.retail_valuation),
-        privateValuation: asCleanNumber(resultObj.private_valuation),
-        partExchangeValuation: asCleanNumber(resultObj.part_exchange_valuation),
-        tradeValuation: asCleanNumber(resultObj.trade_valuation),
-      };
     } else {
-      try {
-        const bregoRes = await fetchOneAutoJson(bregoUrl, oneAutoApiKey);
-        const bResult =
-          bregoRes.payload?.result && typeof bregoRes.payload.result === 'object'
-            ? (bregoRes.payload.result as Record<string, unknown>)
-            : null;
-        if (bregoRes.ok && bregoRes.payload?.success && bResult) {
-          rawValuation = bregoRes.payload;
-          const retailAvg = asCleanNumber(bResult.retail_average_valuation);
-          const tradeAvg = asCleanNumber(bResult.trade_average_valuation);
+      const bregoRes = await fetchOneAutoJson(bregoUrl, oneAutoApiKey);
+      const bResult =
+        bregoRes.payload?.result && typeof bregoRes.payload.result === 'object'
+          ? (bregoRes.payload.result as Record<string, unknown>)
+          : null;
+      if (bregoRes.ok && bregoRes.payload?.success === true && bResult) {
+        rawValuation = bregoRes.payload;
+        const retailAvg = asCleanNumber(bResult.retail_average_valuation);
+        const tradeAvg = asCleanNumber(bResult.trade_average_valuation);
+        if (retailAvg !== null || tradeAvg !== null) {
           valuation = {
             provider: 'Brego',
             vehicleDesc: null,
@@ -504,22 +695,29 @@ Deno.serve(async (req: Request): Promise<Response> => {
             partExchangeValuation: asCleanNumber(bResult.trade_low_valuation) ?? tradeAvg,
             tradeValuation: tradeAvg,
           };
+          valuationStatus = 'verified_clear';
         } else {
-          errors.push(`Valuation: ${extractOneAutoError(payload, status)}`);
+          valuationStatus = 'invalid_response';
+          errors.push('Valuation: Fallback supplier returned no valuation figures.');
         }
-      } catch {
-        errors.push(`Valuation: ${extractOneAutoError(payload, status)}`);
+      } else {
+        valuationStatus = bregoRes.timedOut ? 'supplier_timeout' : 'unavailable';
+        errors.push(`Valuation: ${extractOneAutoError(payload, valuationRes.status)}`);
       }
     }
   } else {
-    errors.push(
-      `Valuation: ${
-        valuationSettled.reason instanceof Error
-          ? valuationSettled.reason.message
-          : 'Request failed'
-      }`,
-    );
+    valuationStatus = 'unavailable';
+    errors.push(`Valuation: ${extractOneAutoError(valuationRes.payload, valuationRes.status)}`);
   }
+
+  const experianStatuses = buildExperianCheckStatuses(
+    rawProvenanceResultObj,
+    provenanceFailureStatus,
+  );
+  const checkStatuses = {
+    ...experianStatuses,
+    valuation: valuationStatus,
+  };
 
   if (!provenance && !valuation) {
     await logApiUsage({
@@ -531,7 +729,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
       latencyMs: Date.now() - startedAt,
     });
 
-    // Failed lookup: DO NOT deduct Buyer Pass credit!
+    const refunded = await safeReleaseReservation('provenance_and_valuation_failed');
+
     return jsonResponse(
       {
         success: false,
@@ -539,23 +738,41 @@ Deno.serve(async (req: Request): Promise<Response> => {
         cached: false,
         provenance: null,
         valuation: null,
+        checkStatuses,
+        creditRefunded: refunded,
         errors,
-        error: errors.join(' | ') || 'Provenance and valuation lookup failed.',
-      },
+        error:
+          errors.join(' | ') ||
+          'Provenance and valuation lookup failed. No report credit was deducted.',
+      } satisfies VehicleProvenanceResponse,
       502,
+      req,
     );
   }
 
   const checkedAt = new Date().toISOString();
+  let creditRefunded = false;
 
   if (!isSandboxMode) {
-    // Deduct credit ONLY when Experian provenance actually succeeded (so failed finance/theft check never burns a credit!)
-    if (provenance && requiresCreditCommit && authedUserId) {
-      await commitVehicleCreditUnlock(authedUserId, vrm, {
+    // Commit credit ONLY when validated Experian provenance actually succeeded;
+    // if Experian failed (even if valuation succeeded), release credit so customer isn't charged for a missing HPI check!
+    if (provenance && reservationId !== null) {
+      const commitRes = await commitVehiclePaidCredit(reservationId, {
         vin: provenance.vin,
         make: provenance.manufacturer ?? cleanMake,
         year: provenance.manufacturedYear ?? cleanYear,
       });
+      if (!commitRes.ok) {
+        await safeReleaseReservation('commit_failed_post_provenance');
+        return errorResponse(
+          'Unable to finalise report unlock after supplier check. Please retry.',
+          503,
+          undefined,
+          req,
+        );
+      }
+    } else if (!provenance && reservationId !== null) {
+      creditRefunded = await safeReleaseReservation(`experian_${provenanceFailureStatus}`);
     }
 
     const hasCritical = Boolean(
@@ -587,18 +804,53 @@ Deno.serve(async (req: Request): Promise<Response> => {
       vrm,
       statusCode: 200,
       latencyMs: Date.now() - startedAt,
-      estCostPence: provenance && valuation ? 220 : 120,
+      estCostPence: provenance && valuation ? PROVENANCE_EST_COST_PENCE : provenance ? 150 : 45,
     });
   }
 
-  return jsonResponse({
-    success: true,
-    vrm,
-    cached: false,
-    ...(isSandboxMode ? { sandboxMode: true } : {}),
-    provenance,
-    valuation,
-    errors,
-    checkedAt,
-  } satisfies VehicleProvenanceResponse);
+  return jsonResponse(
+    {
+      success: true,
+      vrm,
+      cached: false,
+      ...(isSandboxMode ? { sandboxMode: true } : {}),
+      provenance,
+      valuation,
+      checkStatuses,
+      provenanceMeta: {
+        ...(provenance
+          ? {
+              provenance: {
+                provider: 'One Auto API — Experian AutoCheck',
+                endpoint: 'experian/autocheck/v3',
+                retrievedAt: checkedAt,
+                sourceRef: provenance.vin ? `vin:${provenance.vin}` : `vrm:${vrm}`,
+                cached: false,
+                schemaValid: true,
+              },
+            }
+          : {}),
+        ...(valuation
+          ? {
+              valuation: {
+                provider: `One Auto API — ${valuation.provider}`,
+                endpoint:
+                  valuation.provider === 'Brego'
+                    ? 'brego/valuationfromvrm/v2'
+                    : 'autotrader/valuationfromvrm/v2',
+                retrievedAt: checkedAt,
+                sourceRef: `vrm:${vrm}`,
+                cached: false,
+                schemaValid: true,
+              },
+            }
+          : {}),
+      },
+      ...(creditRefunded ? { creditRefunded: true } : {}),
+      errors,
+      checkedAt,
+    } satisfies VehicleProvenanceResponse,
+    200,
+    req,
+  );
 });

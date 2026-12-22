@@ -1,5 +1,10 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
-import { checkUserRateLimit, logApiUsage, requireAuthenticatedUser } from '../_shared/auth.ts';
+import {
+  checkOperationalSpendCap,
+  checkUserRateLimit,
+  logApiUsage,
+  requireAuthenticatedUser,
+} from '../_shared/auth.ts';
 import { resolveUserEntitlement } from '../_shared/entitlements.ts';
 import { verifyInternalTradeReportCall } from '../_shared/trade.ts';
 import { generateTop3Checks } from '../_shared/buyingGuide.ts';
@@ -57,11 +62,28 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
     const entitlement = await resolveUserEntitlement(auth.user);
     const hourlyLimit = entitlement.effectivePaid ? 60 : 15;
-    const withinLimit = await checkUserRateLimit(effectiveUserId, 'vehicle-quick-checks', hourlyLimit);
+    const withinLimit = await checkUserRateLimit(
+      effectiveUserId,
+      'vehicle-quick-checks',
+      hourlyLimit,
+      { failClosed: true },
+    );
     if (!withinLimit) {
       return errorResponse(
         `Hourly AI quick checks limit (${hourlyLimit}/hr) reached. Please wait or unlock a full report.`,
         429,
+        undefined,
+        req,
+      );
+    }
+
+    const spendGuard = await checkOperationalSpendCap(1);
+    if (!spendGuard.allowed) {
+      return errorResponse(
+        spendGuard.reason || 'AI quick checks are temporarily paused.',
+        503,
+        undefined,
+        req,
       );
     }
   }

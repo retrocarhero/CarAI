@@ -226,6 +226,15 @@ export async function exportBrandedPdfReport(item: ScanBatchItem): Promise<void>
 
   const latestOdo = motTests.find((t) => typeof t.odometerValue === 'number');
   const verdict = computeUnifiedVerdict(item);
+  const isDemoReport = Boolean(
+    item.candidate.source === 'demo' ||
+      item.vehicleData?.isDemoData ||
+      item.osintData?.isDemoData ||
+      item.provenanceData?.isDemoData ||
+      item.provenanceData?.sandboxMode ||
+      item.salvageData?.isDemoData ||
+      item.salvageData?.sandboxMode,
+  );
 
   // ============================================================================
   // 1. BRANDED HEADER & UK YELLOW PLATE BADGE
@@ -236,13 +245,15 @@ export async function exportBrandedPdfReport(item: ScanBatchItem): Promise<void>
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(16);
   doc.setTextColor(255, 255, 255);
-  doc.text('Car AI', margin, 11.5);
+  doc.text(isDemoReport ? 'Car AI  [SAMPLE / DEMO]' : 'Car AI', margin, 11.5);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.5);
   doc.setTextColor(219, 234, 254);
   doc.text(
-    pdfSafe(`UK Vehicle Intelligence Dossier  |  Generated ${new Date().toLocaleString('en-GB')}`),
+    pdfSafe(
+      `${isDemoReport ? 'DEMONSTRATION SAMPLE REPORT (NOT LIVE DATA)' : 'UK Vehicle Intelligence Dossier'}  |  Generated ${new Date().toLocaleString('en-GB')}`,
+    ),
     margin,
     17.5,
   );
@@ -270,6 +281,18 @@ export async function exportBrandedPdfReport(item: ScanBatchItem): Promise<void>
   });
 
   y = 32;
+
+  if (isDemoReport) {
+    drawCalloutBox(
+      'DEMONSTRATION / SAMPLE REPORT — NOT A LIVE VEHICLE CHECK',
+      [
+        'This PDF was generated from illustrative demonstration or sandbox fixture data to preview Car AI report structure.',
+        'It must NOT be relied upon as an official DVLA, DVSA, Experian AutoCheck, SalvageGuide, or Auto Trader check for purchasing any vehicle.',
+      ],
+      AMBER_BG,
+      AMBER_TX,
+    );
+  }
 
   // Vehicle Title + Subtitle
   doc.setFont('helvetica', 'bold');
@@ -851,7 +874,11 @@ export async function exportBrandedPdfReport(item: ScanBatchItem): Promise<void>
     doc.setFontSize(7.5);
     doc.setTextColor(...MUTED);
     doc.text(
-      pdfSafe(`Car AI  |  ${item.candidate.formatted}  |  DVLA, DVSA, SalvageGuide, Experian & Auto Trader`),
+      pdfSafe(
+        isDemoReport
+          ? `Car AI SAMPLE / DEMO REPORT (NOT LIVE DATA)  |  ${item.candidate.formatted}`
+          : `Car AI  |  ${item.candidate.formatted}  |  DVLA, DVSA, SalvageGuide, Experian & Auto Trader`,
+      ),
       margin,
       pageH - 8,
     );
@@ -859,7 +886,7 @@ export async function exportBrandedPdfReport(item: ScanBatchItem): Promise<void>
   }
 
   // Output real binary `.pdf` file (Blob for Web download, Base64 for native Android Share)
-  const fileName = `car-ai-report-${item.candidate.normalised.toLowerCase()}.pdf`;
+  const fileName = `${isDemoReport ? 'car-ai-sample-report' : 'car-ai-report'}-${item.candidate.normalised.toLowerCase()}.pdf`;
   const blob = doc.output('blob');
   const dataUri = doc.output('datauristring');
   const base64Data = dataUri.split(',')[1] ?? '';
