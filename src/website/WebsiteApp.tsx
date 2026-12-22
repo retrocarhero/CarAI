@@ -1,10 +1,12 @@
 import { lazy, Suspense, useEffect, useState, type FC } from 'react';
 import { Loader2 } from 'lucide-react';
 import {
+  bindPartnerAttributionToAccount,
   captureAffiliateFromLocation,
   getStoredAffiliateAttribution,
   type AffiliateAttribution,
 } from '../lib/affiliate';
+import { useAuth } from '../contexts/AuthContext';
 import { useRouter } from './router';
 import { HomePage } from './pages/HomePage';
 
@@ -39,6 +41,15 @@ const LazyTradeDashboardPage = lazy(() =>
 const LazyTradeAdminPage = lazy(() =>
   import('./pages/TradeAdminPage').then((m) => ({ default: m.TradeAdminPage })),
 );
+const LazyPartnersPage = lazy(() =>
+  import('./pages/PartnersPage').then((m) => ({ default: m.PartnersPage })),
+);
+const LazyPartnerPortalPage = lazy(() =>
+  import('./pages/PartnerPortalPage').then((m) => ({ default: m.PartnerPortalPage })),
+);
+const LazyPartnerAdminPage = lazy(() =>
+  import('./pages/PartnerAdminPage').then((m) => ({ default: m.PartnerAdminPage })),
+);
 
 const RouteFallback: FC = () => (
   <div className="flex min-h-screen items-center justify-center gap-2 bg-[#F7F9FC] text-sm text-slate-600">
@@ -56,6 +67,7 @@ const RouteFallback: FC = () => (
  *   directly to preserve the existing Android app with zero regression.
  */
 export const WebsiteApp: FC = () => {
+  const { user } = useAuth();
   const { location, navigate } = useRouter();
   const [affiliate, setAffiliate] = useState<AffiliateAttribution | null>(() =>
     getStoredAffiliateAttribution(),
@@ -75,6 +87,13 @@ export const WebsiteApp: FC = () => {
       }
     });
   }, [pathname, location.search, navigate]);
+
+  // Persist referral attribution onto authenticated account so it survives across devices & checkout
+  useEffect(() => {
+    if (user?.id && affiliate?.code) {
+      void bindPartnerAttributionToAccount(user.id);
+    }
+  }, [user?.id, affiliate?.code]);
 
   // Existing multi-plate scanner workspace (preserved intact)
   if (pathname === '/app' || pathname.startsWith('/app/')) {
@@ -156,6 +175,30 @@ export const WebsiteApp: FC = () => {
     return (
       <Suspense fallback={<RouteFallback />}>
         <LazyTradeAdminPage />
+      </Suspense>
+    );
+  }
+
+  if (pathname === '/partners') {
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <LazyPartnersPage affiliate={affiliate} />
+      </Suspense>
+    );
+  }
+
+  if (pathname === '/partners/portal' || pathname.startsWith('/partners/portal/')) {
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <LazyPartnerPortalPage affiliate={affiliate} />
+      </Suspense>
+    );
+  }
+
+  if (pathname === '/admin/partners' || pathname.startsWith('/admin/partners/')) {
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <LazyPartnerAdminPage />
       </Suspense>
     );
   }

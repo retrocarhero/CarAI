@@ -191,6 +191,16 @@ export const SiteLayout: FC<SiteLayoutProps> = ({
                   </Link>
                 </li>
                 <li>
+                  <Link to="/partners" className="text-slate-400 hover:text-white">
+                    Partner programme
+                  </Link>
+                </li>
+                <li>
+                  <Link to="/partners/portal" className="text-slate-400 hover:text-white">
+                    Creator partner portal
+                  </Link>
+                </li>
+                <li>
                   <a
                     href="mailto:trade@carintelligence.co.uk?subject=Car%20AI%20Trade%20Enquiry"
                     className="text-slate-400 hover:text-white"

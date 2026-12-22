@@ -2,12 +2,15 @@ import { supabase } from './supabaseClient';
 
 const STORAGE_KEY = 'carai.affiliate_attribution.v1';
 const CLICK_SESSION_KEY = 'carai.affiliate_click_sent.v1';
-const ATTRIBUTION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const BIND_SESSION_KEY = 'carai.partner_attr_bound.v1';
+const FUNNEL_SESSION_KEY = 'carai.partner_session_id.v1';
+const ATTRIBUTION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days default
 
 export interface AffiliateAttribution {
   code: string;
   displayName?: string | null;
   discountCode?: string | null;
+  discountSummary?: string | null;
   utmSource?: string | null;
   utmMedium?: string | null;
   utmCampaign?: string | null;
@@ -18,6 +21,20 @@ export interface AffiliateAttribution {
 function sanitiseCode(raw: string | null | undefined): string {
   if (!raw) return '';
   return raw.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
+}
+
+function getOrCreateSessionKey(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    let key = window.sessionStorage.getItem(FUNNEL_SESSION_KEY);
+    if (!key) {
+      key = `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      window.sessionStorage.setItem(FUNNEL_SESSION_KEY, key);
+    }
+    return key;
+  } catch {
+    return '';
+  }
 }
 
 export function getStoredAffiliateAttribution(): AffiliateAttribution | null {
@@ -38,9 +55,12 @@ export function getStoredAffiliateAttribution(): AffiliateAttribution | null {
 
 /**
  * Captures an affiliate referral code from `/r/:code` or `?ref=` / `?via=` query parameters,
- * stores a 30-day attribution window, and records the click once per session via Supabase RPC.
+ * stores a 30-day attribution window (overridden by server-configured creator agreement window),
+ * and records the referral visit once per session via `partner-portal` (with legacy RPC fallback).
  */
-export async function captureAffiliateFromLocation(explicitCode?: string): Promise<AffiliateAttribution | null> {
+export async function captureAffiliateFromLocation(
+  explicitCode?: string,
+): Promise<AffiliateAttribution | null> {
   if (typeof window === 'undefined') return null;
 
   const params = new URLSearchParams(window.location.search);
@@ -65,11 +85,52 @@ export async function captureAffiliateFromLocation(explicitCode?: string): Promi
     // Ignore storage quota errors
   }
 
-  // Record click once per browser session for this affiliate code
+  // Record click once per browser session for this referral code
   const sentKey = `${CLICK_SESSION_KEY}:${code}`;
   if (supabase && !window.sessionStorage.getItem(sentKey)) {
     try {
       window.sessionStorage.setItem(sentKey, '1');
+
+      // Primary: Retail Partner Programme funnel event & active campaign lookup
+      const { data: partnerData, error: partnerErr } = await supabase.functions.invoke<{
+        ok?: boolean;
+        code?: string;
+        displayName?: string | null;
+        discountCode?: string | null;
+        discountSummary?: string | null;
+        attributionWindowDays?: number;
+      }>('partner-portal', {
+        body: {
+          action: 'track_event',
+          code,
+          eventType: 'visit',
+          sessionKey: getOrCreateSessionKey(),
+          landingPath: window.location.pathname,
+          utmSource: base.utmSource,
+          utmMedium: base.utmMedium,
+          utmCampaign: base.utmCampaign,
+        },
+      });
+
+      if (!partnerErr && partnerData?.ok) {
+        const windowDays =
+          typeof partnerData.attributionWindowDays === 'number' &&
+          partnerData.attributionWindowDays > 0
+            ? partnerData.attributionWindowDays
+            : 30;
+        const enriched: AffiliateAttribution = {
+          ...base,
+          code: partnerData.code || base.code,
+          displayName: partnerData.displayName ?? null,
+          discountCode: partnerData.discountCode ?? null,
+          discountSummary: partnerData.discountSummary ?? null,
+          expiresAt: now + windowDays * 24 * 60 * 60 * 1000,
+        };
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(enriched));
+        return enriched;
+      }
+
+      // Legacy fallback: affiliate_partners RPC
       const { data } = await supabase.rpc('record_affiliate_click', {
         p_code: code,
         p_landing_path: window.location.pathname,
@@ -93,4 +154,56 @@ export async function captureAffiliateFromLocation(explicitCode?: string): Promi
   }
 
   return base;
+}
+
+/**
+ * Records downstream retail funnel milestones (`free_check`, `report_delivered`)
+ * when a visitor has active partner referral attribution.
+ */
+export async function trackPartnerFunnelEvent(
+  eventType: 'free_check' | 'report_delivered',
+  packageId?: string,
+): Promise<void> {
+  if (typeof window === 'undefined' || !supabase) return;
+  const attr = getStoredAffiliateAttribution();
+  if (!attr?.code) return;
+  try {
+    await supabase.functions.invoke('partner-portal', {
+      body: {
+        action: 'track_event',
+        code: attr.code,
+        eventType,
+        packageId,
+        sessionKey: getOrCreateSessionKey(),
+        landingPath: window.location.pathname,
+      },
+    });
+  } catch {
+    // Non-blocking
+  }
+}
+
+/**
+ * Persists referral attribution server-side against the authenticated user account so
+ * attribution survives sign-up, login, and cross-device checkout.
+ */
+export async function bindPartnerAttributionToAccount(userId: string): Promise<void> {
+  if (typeof window === 'undefined' || !supabase || !userId) return;
+  const attr = getStoredAffiliateAttribution();
+  if (!attr?.code) return;
+
+  const key = `${BIND_SESSION_KEY}:${userId}:${attr.code}`;
+  if (window.sessionStorage.getItem(key)) return;
+  window.sessionStorage.setItem(key, '1');
+
+  try {
+    await supabase.functions.invoke('partner-portal', {
+      body: {
+        action: 'bind_attribution',
+        code: attr.code,
+      },
+    });
+  } catch {
+    // Non-blocking
+  }
 }

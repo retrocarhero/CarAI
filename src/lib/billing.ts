@@ -128,7 +128,7 @@ export interface StartUpgradeResult {
  */
 export async function startPlanUpgrade(
   plan: CheckoutPlanId,
-  options?: { returnPath?: string },
+  options?: { returnPath?: string; promoCode?: string },
 ): Promise<StartUpgradeResult> {
   if (!supabase) {
     throw new Error('Supabase client is not configured.');
@@ -176,6 +176,7 @@ export async function startPlanUpgrade(
   const sep = baseReturn.includes('?') ? '&' : '?';
   const affiliate = getStoredAffiliateAttribution();
 
+  const cleanPromo = options?.promoCode?.trim().toUpperCase();
   const { data, error } = await supabase.functions.invoke<{
     success?: boolean;
     url?: string;
@@ -186,6 +187,7 @@ export async function startPlanUpgrade(
       successUrl: `${baseReturn}${sep}checkout=success&plan=${plan}`,
       cancelUrl: `${baseReturn}${sep}checkout=cancelled`,
       ...(affiliate?.code ? { affiliateCode: affiliate.code } : {}),
+      ...(cleanPromo ? { promoCode: cleanPromo } : {}),
     },
   });
 

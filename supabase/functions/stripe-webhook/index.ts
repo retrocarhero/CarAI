@@ -1,7 +1,17 @@
 import { errorResponse, jsonResponse } from '../_shared/cors.ts';
 import { getSupabaseServerConfig } from '../_shared/auth.ts';
-import { resolveAuthoritativeConsumerCredits } from '../_shared/pricing.ts';
+import { CONSUMER_PLAN_SPECS, resolveAuthoritativeConsumerCredits } from '../_shared/pricing.ts';
 import { verifyStripeSignature } from '../_shared/stripeSignature.ts';
+import {
+  calculateCreatorCommissionPence,
+  DEFAULT_PARTNER_COST_ASSUMPTIONS,
+  extractVatAndNetExVat,
+  isRetailPartnerEligiblePackage,
+  resolveEffectiveCommissionRule,
+  type PartnerAgreementRecord,
+  type PartnerCampaignRecord,
+  type RetailPartnerPackageId,
+} from '../_shared/partnerProgramme.ts';
 
 export { verifyStripeSignature };
 
@@ -331,6 +341,26 @@ Deno.serve(async (req: Request): Promise<Response> => {
       return errorResponse('Failed to reconcile refund/dispute; retry requested.', 500);
     }
 
+    // Also adjust new Retail Partner Programme commission ledger (full reversal, partial refund, or chargeback)
+    const amountRefundedPence =
+      typeof obj.amount_refunded === 'number' && Number.isFinite(obj.amount_refunded)
+        ? Math.round(obj.amount_refunded)
+        : null;
+    await fetch(
+      `${cfg.supabaseUrl}/rest/v1/rpc/adjust_partner_commission_for_refund_or_dispute`,
+      {
+        method: 'POST',
+        headers: dbHeaders,
+        body: JSON.stringify({
+          p_payment_intent_id: paymentIntentId,
+          p_charge_id: chargeId,
+          p_event_type: event.type,
+          p_amount_refunded_pence: amountRefundedPence,
+          p_is_full_reversal: isFullReversal,
+        }),
+      },
+    ).catch(() => {});
+
     // Also mark any matching trade invoice as refunded/disputed if applicable
     if (paymentIntentId) {
       await fetch(
@@ -445,7 +475,188 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   const rpcResult = (await rpcRes.json().catch(() => ({ ok: true }))) as Record<string, unknown>;
 
-  // Record verified affiliate conversion (idempotent via unique billing_event_id)
+  // =========================================================================
+  // Retail-Only Partner Programme Authoritative Commission Ledger Allocation
+  // (Strictly excludes trade_pro, B2B trade, and DealShield transactions!)
+  // =========================================================================
+  const partnerCreatorId =
+    typeof metadata.partner_creator_id === 'string' ? metadata.partner_creator_id.trim() : '';
+  const partnerAgreementId =
+    typeof metadata.partner_agreement_id === 'string' ? metadata.partner_agreement_id.trim() : '';
+  const partnerCampaignId =
+    typeof metadata.partner_campaign_id === 'string' ? metadata.partner_campaign_id.trim() : null;
+  const bundleIdForPartner =
+    typeof metadata.bundle_id === 'string' ? metadata.bundle_id.trim() : '';
+
+  if (
+    (event.type === 'checkout.session.completed' ||
+      event.type === 'checkout.session.async_payment_succeeded') &&
+    !rpcResult.duplicate &&
+    partnerCreatorId &&
+    partnerAgreementId &&
+    isRetailPartnerEligiblePackage(bundleIdForPartner, String(metadata.context ?? 'retail'))
+  ) {
+    try {
+      const [agRes, campRes, settingsRes] = await Promise.all([
+        fetch(
+          `${cfg.supabaseUrl}/rest/v1/partner_agreements?id=eq.${encodeURIComponent(partnerAgreementId)}&creator_id=eq.${encodeURIComponent(partnerCreatorId)}&limit=1`,
+          { headers: dbHeaders },
+        ),
+        partnerCampaignId
+          ? fetch(
+              `${cfg.supabaseUrl}/rest/v1/partner_campaigns?id=eq.${encodeURIComponent(partnerCampaignId)}&limit=1`,
+              { headers: dbHeaders },
+            )
+          : Promise.resolve(null),
+        fetch(`${cfg.supabaseUrl}/rest/v1/partner_programme_settings?id=eq.1&limit=1`, {
+          headers: dbHeaders,
+        }),
+      ]);
+
+      const agRows = agRes.ok ? ((await agRes.json().catch(() => [])) as PartnerAgreementRecord[]) : [];
+      const agreement = agRows[0];
+      const campRows = campRes?.ok
+        ? ((await campRes.json().catch(() => [])) as PartnerCampaignRecord[])
+        : [];
+      const campaign = campRows[0] ?? null;
+      const setRows = settingsRes.ok
+        ? ((await settingsRes.json().catch(() => [])) as Array<Record<string, number>>)
+        : [];
+      const s = setRows[0];
+
+      if (agreement && agreement.accepted_at) {
+        const retailPkgId = bundleIdForPartner as RetailPartnerPackageId;
+        const spec = CONSUMER_PLAN_SPECS[retailPkgId];
+        const grossPence = spec.pricePence;
+        const netPaidPence = amountPence ?? grossPence;
+        const discountPence = Math.max(0, grossPence - netPaidPence);
+        const vatRateBps = agreement.vat_rate_bps ?? DEFAULT_PARTNER_COST_ASSUMPTIONS.vatRateBps;
+        const { vatPence, netExVatPence } = extractVatAndNetExVat(netPaidPence, vatRateBps);
+
+        const commRule = resolveEffectiveCommissionRule({
+          packageId: retailPkgId,
+          agreement,
+          campaign,
+        });
+        const creditsSold = Math.max(1, creditsDelta || spec.credits);
+        const commissionPence = calculateCreatorCommissionPence({
+          commissionType: commRule.commissionType,
+          commissionValue: commRule.commissionValue,
+          reportCreditsSold: creditsSold,
+          netExVatPence,
+        });
+
+        const supplierCostPence =
+          (s?.est_supplier_cost_per_credit_pence ??
+            DEFAULT_PARTNER_COST_ASSUMPTIONS.supplierCostPerCreditPence) * creditsSold;
+        const aiCostPence =
+          (s?.est_ai_cost_per_credit_pence ??
+            DEFAULT_PARTNER_COST_ASSUMPTIONS.aiCostPerCreditPence) * creditsSold;
+        const paymentFeePence =
+          netPaidPence > 0
+            ? Math.round(
+                (netPaidPence *
+                  (s?.est_payment_fee_bps ?? DEFAULT_PARTNER_COST_ASSUMPTIONS.paymentFeeBps)) /
+                  10_000,
+              ) +
+              (s?.est_payment_fee_fixed_pence ??
+                DEFAULT_PARTNER_COST_ASSUMPTIONS.paymentFeeFixedPence)
+            : 0;
+
+        const holdingDays = agreement.holding_period_days ?? 14;
+        const payableAfter = new Date(Date.now() + holdingDays * 86_400_000).toISOString();
+        const resolvedBuyerId = typeof rpcResult.userId === 'string' ? rpcResult.userId : userId;
+
+        await fetch(
+          `${cfg.supabaseUrl}/rest/v1/partner_commission_ledger?on_conflict=billing_event_id`,
+          {
+            method: 'POST',
+            headers: {
+              ...dbHeaders,
+              Prefer: 'resolution=ignore-duplicates,return=minimal',
+            },
+            body: JSON.stringify({
+              billing_event_id: event.id,
+              creator_id: partnerCreatorId,
+              campaign_id: partnerCampaignId,
+              agreement_id: agreement.id,
+              agreement_version: agreement.version,
+              buyer_user_id: resolvedBuyerId,
+              stripe_payment_intent_id: paymentIntentId,
+              stripe_charge_id: chargeId,
+              stripe_checkout_session_id: typeof obj.id === 'string' ? obj.id : null,
+              package_id: retailPkgId,
+              report_credits_sold: creditsSold,
+              attribution_source:
+                metadata.attribution_source === 'promo_code' ||
+                metadata.attribution_source === 'account_attribution'
+                  ? metadata.attribution_source
+                  : 'referral_link',
+              promo_code_used:
+                typeof metadata.promo_code_used === 'string' ? metadata.promo_code_used : null,
+              gross_amount_pence: grossPence,
+              discount_pence: discountPence,
+              net_paid_pence: netPaidPence,
+              vat_pence: vatPence,
+              net_ex_vat_pence: netExVatPence,
+              commission_type: commRule.commissionType,
+              commission_rate_value: commRule.commissionValue,
+              commission_pence: commissionPence,
+              original_commission_pence: commissionPence,
+              supplier_cost_pence: supplierCostPence,
+              ai_cost_pence: aiCostPence,
+              payment_fee_pence: paymentFeePence,
+              cost_basis: 'estimated',
+              currency: typeof obj.currency === 'string' ? obj.currency.toLowerCase() : 'gbp',
+              status: 'pending',
+              payable_after: payableAfter,
+              calculation_snapshot: {
+                agreementVersion: agreement.version,
+                vatRateBps,
+                commissionType: commRule.commissionType,
+                commissionValue: commRule.commissionValue,
+                creditsSold,
+                netExVatPence,
+                commissionPence,
+              },
+            }),
+          },
+        );
+
+        // Increment campaign redemption count & log purchase_completed funnel event
+        if (campaign) {
+          await fetch(
+            `${cfg.supabaseUrl}/rest/v1/partner_campaigns?id=eq.${encodeURIComponent(campaign.id)}`,
+            {
+              method: 'PATCH',
+              headers: { ...dbHeaders, Prefer: 'return=minimal' },
+              body: JSON.stringify({
+                redemptions_count: (campaign.redemptions_count ?? 0) + 1,
+                updated_at: new Date().toISOString(),
+              }),
+            },
+          ).catch(() => {});
+
+          await fetch(`${cfg.supabaseUrl}/rest/v1/partner_funnel_events`, {
+            method: 'POST',
+            headers: { ...dbHeaders, Prefer: 'return=minimal' },
+            body: JSON.stringify({
+              creator_id: partnerCreatorId,
+              campaign_id: campaign.id,
+              referral_code: campaign.referral_code,
+              user_id: resolvedBuyerId,
+              event_type: 'purchase_completed',
+              package_id: retailPkgId,
+            }),
+          }).catch(() => {});
+        }
+      }
+    } catch {
+      // Never fail customer credit fulfillment if partner ledger write hits a transient error
+    }
+  }
+
+  // Record legacy affiliate conversion (idempotent via unique billing_event_id; retail-only)
   const rawAffiliateCode =
     typeof metadata.affiliate_code === 'string' ? metadata.affiliate_code.trim().toUpperCase() : '';
   if (

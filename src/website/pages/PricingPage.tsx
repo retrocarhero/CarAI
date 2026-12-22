@@ -38,7 +38,10 @@ export const PricingPage: FC<{ affiliate?: AffiliateAttribution | null }> = ({
   const { user } = useAuth();
   const { location } = useRouter();
   const [busyPlan, setBusyPlan] = useState<CheckoutPlanId | null>(null);
-  const [pendingPlan, setPendingPlan] = useState<CheckoutPlanId | null>(null);
+  const [pendingCheckout, setPendingCheckout] = useState<{
+    planId: CheckoutPlanId;
+    promoCode?: string;
+  } | null>(null);
   const [authOpen, setAuthOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -49,11 +52,11 @@ export const PricingPage: FC<{ affiliate?: AffiliateAttribution | null }> = ({
     canonicalPath: '/pricing',
   });
 
-  const launchCheckout = useCallback(async (planId: CheckoutPlanId) => {
+  const launchCheckout = useCallback(async (planId: CheckoutPlanId, promoCode?: string) => {
     setBusyPlan(planId);
     setError(null);
     try {
-      await startPlanUpgrade(planId, { returnPath: '/account' });
+      await startPlanUpgrade(planId, { returnPath: '/account', promoCode });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to start Stripe Checkout right now.');
     } finally {
@@ -62,27 +65,27 @@ export const PricingPage: FC<{ affiliate?: AffiliateAttribution | null }> = ({
   }, []);
 
   const handleSelectPlan = useCallback(
-    (planId: CheckoutPlanId) => {
+    (planId: CheckoutPlanId, promoCode?: string) => {
       setError(null);
       if (!user) {
-        setPendingPlan(planId);
+        setPendingCheckout({ planId, promoCode });
         setAuthOpen(true);
         return;
       }
-      void launchCheckout(planId);
+      void launchCheckout(planId, promoCode);
     },
     [user, launchCheckout],
   );
 
   // Resume checkout immediately once a guest completes sign-in / sign-up inside AuthModal
   useEffect(() => {
-    if (user && pendingPlan) {
-      const next = pendingPlan;
-      setPendingPlan(null);
+    if (user && pendingCheckout) {
+      const next = pendingCheckout;
+      setPendingCheckout(null);
       setAuthOpen(false);
-      void launchCheckout(next);
+      void launchCheckout(next.planId, next.promoCode);
     }
-  }, [user, pendingPlan, launchCheckout]);
+  }, [user, pendingCheckout, launchCheckout]);
 
   const params = new URLSearchParams(location.search);
   const wasCancelled = params.get('checkout') === 'cancelled';
@@ -185,7 +188,7 @@ export const PricingPage: FC<{ affiliate?: AffiliateAttribution | null }> = ({
         open={authOpen}
         onClose={() => {
           setAuthOpen(false);
-          setPendingPlan(null);
+          setPendingCheckout(null);
         }}
         contextMessage="Sign in or create a free Car AI account so your purchased credits and reports are linked permanently to your account."
       />

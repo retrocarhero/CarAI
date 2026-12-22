@@ -46,7 +46,7 @@ import { supabase } from '../../lib/supabaseClient';
 import { formatUkVrm, isPlausibleUkVrm, normaliseVrm } from '../../lib/vrm';
 import { computeUnifiedVerdict } from '../../lib/vehicleVerdict';
 import type { CheckoutPlanId } from '../../lib/pricingCatalog';
-import type { AffiliateAttribution } from '../../lib/affiliate';
+import { trackPartnerFunnelEvent, type AffiliateAttribution } from '../../lib/affiliate';
 import { DossierScreen } from '../../components/DossierScreen';
 import { MileageChart } from '../../components/MileageChart';
 import { UkPlateBadge } from '../../components/UkPlateBadge';
@@ -174,7 +174,10 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
   const [watchlist, setWatchlist] = useState<TradeWatchlistItem[]>([]);
   const [paywallOpen, setPaywallOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
-  const [pendingPlan, setPendingPlan] = useState<CheckoutPlanId | null>(null);
+  const [pendingCheckout, setPendingCheckout] = useState<{
+    planId: CheckoutPlanId;
+    promoCode?: string;
+  } | null>(null);
   const [busyPlan, setBusyPlan] = useState<CheckoutPlanId | null>(null);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
   const [expandedMotIndex, setExpandedMotIndex] = useState<number | null>(0);
@@ -244,20 +247,21 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
 
   // Resume pending Stripe Checkout automatically after guest signs in
   useEffect(() => {
-    if (!user || !pendingPlan) return;
-    const next = pendingPlan;
-    setPendingPlan(null);
+    if (!user || !pendingCheckout) return;
+    const next = pendingCheckout;
+    setPendingCheckout(null);
     setAuthOpen(false);
-    setBusyPlan(next);
+    setBusyPlan(next.planId);
     setCheckoutError(null);
-    void startPlanUpgrade(next, {
+    void startPlanUpgrade(next.planId, {
       returnPath: validVrm ? `/check/${encodeURIComponent(normalisedVrm)}` : '/check',
+      promoCode: next.promoCode,
     })
       .catch((err) => {
         setCheckoutError(err instanceof Error ? err.message : 'Unable to start Stripe Checkout.');
       })
       .finally(() => setBusyPlan(null));
-  }, [user, pendingPlan, validVrm, normalisedVrm]);
+  }, [user, pendingCheckout, validVrm, normalisedVrm]);
 
   const runLiveLookup = useCallback(
     async (vrm: string) => {
@@ -282,6 +286,8 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
           setLookupError(
             vehicleData.errors[0]?.message || 'Vehicle not found in DVLA/DVSA records.',
           );
+        } else {
+          void trackPartnerFunnelEvent('free_check');
         }
 
         setItem((prev) =>
@@ -526,6 +532,10 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
       };
     });
 
+    if (provRes.status === 'fulfilled' || salvRes.status === 'fulfilled') {
+      void trackPartnerFunnelEvent('report_delivered');
+    }
+
     void refreshBilling();
   }, [item, user?.id, planCaps, billing.unlockedVrms, apiMode, refreshBilling]);
 
@@ -621,16 +631,17 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
     [user?.id, watchlist],
   );
 
-  const handleGuestSelectPlan = (planId: CheckoutPlanId) => {
+  const handleGuestSelectPlan = (planId: CheckoutPlanId, promoCode?: string) => {
     setCheckoutError(null);
     if (!user) {
-      setPendingPlan(planId);
+      setPendingCheckout({ planId, promoCode });
       setAuthOpen(true);
       return;
     }
     setBusyPlan(planId);
     void startPlanUpgrade(planId, {
       returnPath: validVrm ? `/check/${encodeURIComponent(normalisedVrm)}` : '/check',
+      promoCode,
     })
       .catch((err) => {
         setCheckoutError(err instanceof Error ? err.message : 'Unable to start Stripe Checkout.');
@@ -1243,10 +1254,10 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
         open={authOpen}
         onClose={() => {
           setAuthOpen(false);
-          setPendingPlan(null);
+          setPendingCheckout(null);
         }}
         contextMessage={
-          pendingPlan
+          pendingCheckout
             ? `Sign in or create a free Car AI account to continue to Stripe Checkout and unlock ${formattedVrm}.`
             : `Sign in to save ${formattedVrm}, access AI top-3 checks, and unlock full provenance reports.`
         }
