@@ -478,6 +478,11 @@ alter table public.affiliate_conversions
   add constraint affiliate_conversions_status_check
   check (status in ('pending', 'approved', 'paid', 'reversed_refund', 'reversed_chargeback'));
 
+-- Drop legacy 9-arg overload first so PostgREST never hits PGRST203 ambiguity
+drop function if exists public.process_stripe_billing_event(
+  text, uuid, text, text, text, text, integer, timestamptz, jsonb
+);
+
 -- Upgrade process_stripe_billing_event with reconciliation metadata & out-of-order subscription guard
 create or replace function public.process_stripe_billing_event(
   p_event_id text,
