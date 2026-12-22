@@ -258,6 +258,20 @@ Deno.serve(async (req: Request): Promise<Response> => {
     );
   }
 
+  // Keep live consumer payments fail-closed during pre-launch testing unless explicitly enabled
+  const isLiveStripeKey =
+    stripeSecret.startsWith('sk_live_') || stripeSecret.startsWith('rk_live_');
+  const consumerLiveEnabled =
+    Deno.env.get('CONSUMER_LIVE_BILLING_ENABLED')?.trim().toLowerCase() === 'true';
+  if (isLiveStripeKey && !consumerLiveEnabled) {
+    return errorResponse(
+      'Live consumer payments are currently disabled during pre-launch testing. No charge was created.',
+      503,
+      undefined,
+      req,
+    );
+  }
+
   const { attribution, promoError } = await resolveRetailPartnerAttribution({
     userId: user.id,
     planId: body.plan,
