@@ -52,6 +52,7 @@ export const SiteLayout: FC<SiteLayoutProps> = ({
               at checkout.
             </span>
           )}
+          <span className="ml-2 text-blue-100/90">(Partner referral link)</span>
         </div>
       )}
 
@@ -187,6 +188,16 @@ export const SiteLayout: FC<SiteLayoutProps> = ({
                 <li>
                   <Link to="/trade" className="text-slate-400 hover:text-white">
                     For dealers (Trade)
+                  </Link>
+                </li>
+                <li>
+                  <Link to="/partners" className="text-slate-400 hover:text-white">
+                    Partner programme
+                  </Link>
+                </li>
+                <li>
+                  <Link to="/partners/portal" className="text-slate-400 hover:text-white">
+                    Creator partner portal
                   </Link>
                 </li>
                 <li>

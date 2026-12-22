@@ -1,5 +1,5 @@
 import { supabase } from './supabaseClient';
-import { loadSavedApiMode } from './plateIntelApi';
+import { isMockModeAllowed, loadSavedApiMode } from './plateIntelApi';
 import { normaliseVrm } from './vrm';
 import type {
   ApiMode,
@@ -299,13 +299,19 @@ export async function fetchVehicleProvenance(
 
   const mode = options?.mode ?? loadSavedApiMode();
   if (mode === 'mock') {
+    if (!isMockModeAllowed()) {
+      throw new Error('Demo provenance data is disabled in production.');
+    }
     await new Promise((r) => setTimeout(r, 320));
-    return buildMockProvenance(cleanVrm, currentMileage);
+    return {
+      ...buildMockProvenance(cleanVrm, currentMileage),
+      isDemoData: true,
+    };
   }
 
   if (!supabase) {
     throw new Error(
-      'Supabase client is not configured. Check VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in .env.local.',
+      'Live vehicle intelligence backend is not configured. Please try again later.',
     );
   }
 

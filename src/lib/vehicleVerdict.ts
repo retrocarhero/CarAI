@@ -1,4 +1,4 @@
-import type { ScanBatchItem } from '../types/plateIntel';
+import type { ScanBatchItem, SupplierCheckStatus } from '../types/plateIntel';
 
 export type UnifiedVerdictLevel = 'critical' | 'warning' | 'incomplete' | 'clear';
 
@@ -14,10 +14,24 @@ export interface UnifiedVehicleVerdict {
   provenanceChecked: boolean;
 }
 
+const INCOMPLETE_STATUSES = new Set<SupplierCheckStatus>([
+  'partial',
+  'unavailable',
+  'supplier_timeout',
+  'invalid_response',
+]);
+
+function hasIncompleteStatus(statuses?: Record<string, SupplierCheckStatus | undefined>): boolean {
+  if (!statuses) return false;
+  return Object.values(statuses).some((s) => Boolean(s && INCOMPLETE_STATUSES.has(s)));
+}
+
 /**
  * Single authoritative verdict engine used identically across DossierScreen,
- * CaptureScreen, ForecourtRadar, HistoryScreen, and the exported Branded PDF (#11, #14).
- * Never displays a misleading "All Clear" green verdict when DVLA/DVSA or Experian failed.
+ * CaptureScreen, ForecourtRadar, HistoryScreen, and exported Branded PDFs.
+ *
+ * Core safety rule: Missing, timed-out, malformed, sandboxed, or partial supplier
+ * responses NEVER produce a misleading "All Clear" green verdict.
  */
 export function computeUnifiedVerdict(item: ScanBatchItem): UnifiedVehicleVerdict {
   const redFlags = item.vehicleData?.redFlags ?? [];
@@ -28,7 +42,18 @@ export function computeUnifiedVerdict(item: ScanBatchItem): UnifiedVehicleVerdic
   const isProvSandbox = Boolean(item.provenanceData?.sandboxMode);
   const isSalvageSandbox = Boolean(item.salvageData?.sandboxMode);
 
-  const hasLiveSalvageAlert = Boolean(item.salvageData?.salvageFound && !isSalvageSandbox);
+  const salvageStatus = item.salvageData?.checkStatus;
+  const salvageIncomplete =
+    Boolean(salvageStatus && INCOMPLETE_STATUSES.has(salvageStatus)) ||
+    (isSalvageSandbox && salvageStatus === 'not_performed');
+  const provenanceStatusIncomplete = hasIncompleteStatus(item.provenanceData?.checkStatuses);
+  const lookupStatusIncomplete = hasIncompleteStatus(item.vehicleData?.checkStatuses);
+
+  const hasLiveSalvageAlert = Boolean(
+    !isSalvageSandbox &&
+      (item.salvageData?.salvageFound || salvageStatus === 'verified_adverse'),
+  );
+
   const hasLiveProvenanceAlert = Boolean(
     prov &&
       !isProvSandbox &&
@@ -36,6 +61,7 @@ export function computeUnifiedVerdict(item: ScanBatchItem): UnifiedVehicleVerdic
         prov.stolenCount > 0 ||
         prov.writeOffCount > 0 ||
         prov.isScrapped ||
+        prov.certificateOfDestructionIssued ||
         prov.highRiskCount > 0),
   );
 
@@ -49,9 +75,14 @@ export function computeUnifiedVerdict(item: ScanBatchItem): UnifiedVehicleVerdic
     item.stages.vehicle === 'partial' ||
     item.stages.salvage === 'error' ||
     item.stages.provenance === 'error' ||
-    provenancePartialErr;
+    provenancePartialErr ||
+    salvageIncomplete ||
+    provenanceStatusIncomplete ||
+    lookupStatusIncomplete;
 
-  const provenanceChecked = Boolean(prov && !isProvSandbox);
+  const provenanceChecked = Boolean(
+    prov && !isProvSandbox && !provenanceStatusIncomplete,
+  );
   const isIncompleteCheck = hasStageErrors || (dvlaMissing && dvsaMissing);
 
   if (hasLiveProvenanceAlert || hasLiveSalvageAlert) {
@@ -65,7 +96,9 @@ export function computeUnifiedVerdict(item: ScanBatchItem): UnifiedVehicleVerdic
           : 'Insurance Write-Off',
       );
     }
-    if (prov?.isScrapped && !isProvSandbox) reasons.push('Scrapped');
+    if ((prov?.isScrapped || prov?.certificateOfDestructionIssued) && !isProvSandbox) {
+      reasons.push('Scrapped');
+    }
     if (hasLiveSalvageAlert) reasons.push('Salvage Auction History');
 
     return {
@@ -86,8 +119,8 @@ export function computeUnifiedVerdict(item: ScanBatchItem): UnifiedVehicleVerdic
       level: 'critical',
       headline: `${criticalCount} critical DVLA/MOT risk${criticalCount === 1 ? '' : 's'} detected — inspect carefully`,
       subDetail: provenanceChecked
-        ? 'Official Experian provenance is clear, but critical DVLA/MOT risks require inspection.'
-        : 'Official Finance, Stolen & Write-Off provenance has not been run yet.',
+        ? 'No adverse Experian provenance records found, but critical DVLA/MOT risks require inspection.'
+        : 'Official Finance, Stolen & Write-Off provenance has not been verified yet.',
       criticalCount,
       warningCount,
       hasLiveSalvageAlert,
@@ -100,9 +133,9 @@ export function computeUnifiedVerdict(item: ScanBatchItem): UnifiedVehicleVerdic
   if (isIncompleteCheck) {
     return {
       level: 'incomplete',
-      headline: 'Partial check — one or more data sources could not load',
+      headline: 'Partial check — one or more data sources could not be verified',
       subDetail:
-        'Missing checks do NOT guarantee a clear vehicle history. Review warnings and retry failed sources.',
+        'Missing, timed-out, or invalid supplier responses do NOT confirm a clear vehicle history. Review warnings and retry failed sources.',
       criticalCount,
       warningCount,
       hasLiveSalvageAlert,
@@ -117,7 +150,7 @@ export function computeUnifiedVerdict(item: ScanBatchItem): UnifiedVehicleVerdic
       level: 'warning',
       headline: `${warningCount} advisory notice${warningCount === 1 ? '' : 's'} found`,
       subDetail: provenanceChecked
-        ? 'Experian provenance clear; review advisory items before buying.'
+        ? 'No adverse Experian provenance records found; review advisory items before buying.'
         : 'DVLA/MOT advisories found; unlock Experian Provenance for Finance, Stolen & Write-Off.',
       criticalCount,
       warningCount,
@@ -131,11 +164,11 @@ export function computeUnifiedVerdict(item: ScanBatchItem): UnifiedVehicleVerdic
   return {
     level: 'clear',
     headline: provenanceChecked
-      ? 'All checked DVLA, MOT & Experian Provenance records clear'
-      : 'DVLA & MOT checks clear — Provenance not yet checked',
+      ? 'No adverse issues recorded across checked DVLA, MOT & Experian sources'
+      : 'No issues recorded in DVLA & MOT — Provenance not yet checked',
     subDetail: provenanceChecked
-      ? 'No finance, stolen, write-off, mileage drop, or export markers found at time of check.'
-      : 'Free DVLA/MOT checks passed. Run Official Provenance & SalvageGuide for Finance, Stolen & Cat S/N coverage.',
+      ? 'No finance, stolen, write-off, mileage drop, or export markers were returned at time of check. Always complete a physical inspection.'
+      : 'Free DVLA/MOT checks returned no flags. Run Official Provenance & SalvageGuide for Finance, Stolen & Cat S/N coverage.',
     criticalCount,
     warningCount,
     hasLiveSalvageAlert,
@@ -144,4 +177,3 @@ export function computeUnifiedVerdict(item: ScanBatchItem): UnifiedVehicleVerdic
     provenanceChecked,
   };
 }
-

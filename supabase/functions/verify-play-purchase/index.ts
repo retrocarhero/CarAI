@@ -1,21 +1,18 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
 import {
+  checkUserRateLimit,
   getSupabaseServerConfig,
   logApiUsage,
   requireAuthenticatedUser,
+  sanitizeClientError,
 } from '../_shared/auth.ts';
+import { GOOGLE_PLAY_PRODUCT_SPECS } from '../_shared/pricing.ts';
 
 interface VerifyPlayPurchaseRequest {
   productId: string;
   purchaseToken: string;
   purchaseType: 'inapp' | 'subscription';
 }
-
-const PRODUCT_TO_PLAN: Record<string, { planTier: 'buyer_pass' | 'trade_pro'; credits: number }> = {
-  car_ai_buyer_pass_3pack: { planTier: 'buyer_pass', credits: 3 },
-  car_ai_buyer_pass_single: { planTier: 'buyer_pass', credits: 1 },
-  car_ai_trade_pro_monthly: { planTier: 'trade_pro', credits: 0 },
-};
 
 function base64UrlEncode(input: Uint8Array | string): string {
   const bytes = typeof input === 'string' ? new TextEncoder().encode(input) : input;
@@ -88,52 +85,62 @@ async function getGooglePlayAccessToken(serviceAccountJson: string): Promise<str
 }
 
 /**
- * Hardened Google Play Billing verification (Audit Finding #3):
- * - Enforces purchaseToken replay protection & single-account ownership.
- * - Verifies productId & expiryTime inside Google Play API response.
- * - Calls Google Play `:acknowledge` so purchases are not auto-refunded after 3 days.
- * - Fails closed if Supabase profile persistence fails.
+ * Hardened Google Play Billing verification:
+ * - Fail-closed per-user rate limit (20/hr).
+ * - Verifies live receipt & productId against Google Play Developer API.
+ * - Uses atomic `process_play_billing_event` Postgres RPC (advisory lock replay protection,
+ *   cross-account 409 conflict rejection, additive credit increment instead of overwrite).
+ * - Acknowledges purchase so Google does not auto-refund after 3 days.
  */
 Deno.serve(async (req: Request): Promise<Response> => {
   const preflight = handleCorsPreflight(req);
   if (preflight) return preflight;
 
   if (req.method !== 'POST') {
-    return errorResponse('Method not allowed. Use POST.', 405);
+    return errorResponse('Method not allowed. Use POST.', 405, undefined, req);
   }
 
   const startedAt = Date.now();
   const auth = await requireAuthenticatedUser(req);
   if (!auth.ok) {
-    return errorResponse(auth.message, auth.status);
+    return errorResponse(auth.message, auth.status, undefined, req);
   }
   const user = auth.user;
+
+  const withinLimit = await checkUserRateLimit(user.id, 'verify-play-purchase', 20, {
+    failClosed: true,
+  });
+  if (!withinLimit) {
+    return errorResponse('Too many purchase verification attempts. Please wait.', 429, undefined, req);
+  }
 
   let body: VerifyPlayPurchaseRequest;
   try {
     body = (await req.json()) as VerifyPlayPurchaseRequest;
   } catch {
-    return errorResponse('Invalid JSON request body.', 400);
+    return errorResponse('Invalid JSON request body.', 400, undefined, req);
   }
 
-  const mapped = PRODUCT_TO_PLAN[body.productId];
+  const mapped = GOOGLE_PLAY_PRODUCT_SPECS[body.productId];
   const purchaseToken = body.purchaseToken?.trim() ?? '';
   if (!mapped || purchaseToken.length < 10) {
-    return errorResponse('Invalid productId or missing purchaseToken.', 400);
+    return errorResponse('Invalid productId or missing purchaseToken.', 400, undefined, req);
   }
 
   const packageName = Deno.env.get('GOOGLE_PLAY_PACKAGE_NAME')?.trim();
   const serviceAccountJson = Deno.env.get('GOOGLE_PLAY_SERVICE_ACCOUNT_JSON')?.trim();
   if (!packageName || !serviceAccountJson) {
     return errorResponse(
-      'Google Play Billing verification is not configured yet (set GOOGLE_PLAY_PACKAGE_NAME and GOOGLE_PLAY_SERVICE_ACCOUNT_JSON).',
+      'Google Play Billing verification is not configured on the server yet.',
       503,
+      undefined,
+      req,
     );
   }
 
   const cfg = getSupabaseServerConfig();
   if (!cfg?.serviceKey) {
-    return errorResponse('Server misconfiguration: SUPABASE_SERVICE_ROLE_KEY unavailable.', 500);
+    return errorResponse('Server misconfiguration: database credentials unavailable.', 500, undefined, req);
   }
 
   const dbHeaders = {
@@ -144,32 +151,17 @@ Deno.serve(async (req: Request): Promise<Response> => {
   };
 
   try {
-    // 1. Replay & ownership check: reject tokens already redeemed by another user
-    const eventKey = `play_${purchaseToken.slice(0, 120)}`;
-    const existingRes = await fetch(
-      `${cfg.supabaseUrl}/rest/v1/billing_events?event_id=eq.${encodeURIComponent(eventKey)}&select=user_id,plan_tier&limit=1`,
-      { method: 'GET', headers: dbHeaders },
+    // Stable SHA-256 event key so long Google Play tokens never collide after truncation
+    const digest = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(`play-token:${purchaseToken}`),
     );
-    if (existingRes.ok) {
-      const existingRows = (await existingRes.json().catch(() => [])) as Array<{
-        user_id?: string;
-        plan_tier?: string;
-      }>;
-      const existing = existingRows[0];
-      if (existing) {
-        if (existing.user_id && existing.user_id !== user.id) {
-          return errorResponse('This Google Play purchase token is already linked to another account.', 409);
-        }
-        return jsonResponse({
-          success: true,
-          planTier: existing.plan_tier ?? mapped.planTier,
-          verified: true,
-          alreadyRedeemed: true,
-        });
-      }
-    }
+    const tokenHash = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    const eventKey = `play_${tokenHash}`;
 
-    // 2. Verify live receipt with Google Play Developer API
+    // 1. Verify live receipt with Google Play Developer API
     const accessToken = await getGooglePlayAccessToken(serviceAccountJson);
     const endpoint =
       body.purchaseType === 'subscription'
@@ -183,7 +175,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
     const playPayload = (await playRes.json().catch(() => null)) as Record<string, unknown> | null;
     if (!playRes.ok || !playPayload) {
-      return errorResponse(`Google Play verification failed (HTTP ${playRes.status}).`, 402);
+      return errorResponse(`Google Play verification failed (HTTP ${playRes.status}).`, 402, undefined, req);
     }
 
     let planExpiresAt: string | null = null;
@@ -205,11 +197,70 @@ Deno.serve(async (req: Request): Promise<Response> => {
     }
 
     if (!isValid) {
-      return errorResponse('Google Play purchase is not active, expired, or product mismatch.', 402);
+      return errorResponse(
+        'Google Play purchase is not active, expired, or does not match the selected product.',
+        402,
+        undefined,
+        req,
+      );
     }
 
-    // 3. Acknowledge purchase with Google Play (required within 3 days or Google auto-refunds!)
-    if (playPayload.acknowledgementState !== 1 && playPayload.acknowledgementState !== 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED') {
+    // 2. Persist entitlement atomically via Postgres RPC (single transaction, additive credits, replay lock)
+    const rpcRes = await fetch(`${cfg.supabaseUrl}/rest/v1/rpc/process_play_billing_event`, {
+      method: 'POST',
+      headers: dbHeaders,
+      body: JSON.stringify({
+        p_event_id: eventKey,
+        p_user_id: user.id,
+        p_purchase_token: purchaseToken,
+        p_event_type: `play.${body.purchaseType}.verified`,
+        p_plan_tier: mapped.planTier,
+        p_credits_delta: mapped.credits,
+        p_plan_expires_at: planExpiresAt,
+        p_payload: playPayload,
+      }),
+    });
+
+    if (!rpcRes.ok) {
+      return errorResponse(
+        'Failed to persist verified Google Play entitlement. Please retry.',
+        500,
+        undefined,
+        req,
+      );
+    }
+
+    const rpcData = (await rpcRes.json().catch(() => null)) as {
+      ok?: boolean;
+      conflict?: boolean;
+      duplicate?: boolean;
+      planTier?: string;
+      reason?: string;
+    } | null;
+
+    if (rpcData?.conflict) {
+      return errorResponse(
+        'This Google Play purchase token is already linked to another Car AI account.',
+        409,
+        undefined,
+        req,
+      );
+    }
+
+    if (!rpcData?.ok) {
+      return errorResponse(
+        sanitizeClientError(rpcData?.reason, 'Unable to redeem Google Play purchase.'),
+        500,
+        undefined,
+        req,
+      );
+    }
+
+    // 3. Acknowledge purchase with Google Play after atomic persistence succeeds
+    if (
+      playPayload.acknowledgementState !== 1 &&
+      playPayload.acknowledgementState !== 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED'
+    ) {
       const ackEndpoint =
         body.purchaseType === 'subscription'
           ? `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${encodeURIComponent(packageName)}/purchases/subscriptions/${encodeURIComponent(body.productId)}/tokens/${encodeURIComponent(purchaseToken)}:acknowledge`
@@ -225,43 +276,6 @@ Deno.serve(async (req: Request): Promise<Response> => {
       }).catch(() => {});
     }
 
-    // 4. Persist entitlement atomically via RPC (reusing process_stripe_billing_event pattern)
-    const profileRes = await fetch(`${cfg.supabaseUrl}/rest/v1/profiles?on_conflict=id`, {
-      method: 'POST',
-      headers: {
-        ...dbHeaders,
-        Prefer: 'resolution=merge-duplicates,return=minimal',
-      },
-      body: JSON.stringify({
-        id: user.id,
-        plan_tier: mapped.planTier,
-        billing_provider: 'google_play',
-        play_purchase_token: purchaseToken,
-        plan_expires_at: planExpiresAt,
-        ...(mapped.credits > 0 ? { buyer_pass_credits: mapped.credits } : {}),
-        updated_at: new Date().toISOString(),
-      }),
-    });
-
-    if (!profileRes.ok) {
-      const errText = await profileRes.text().catch(() => '');
-      return errorResponse(`Failed to persist Google Play entitlement: ${errText.slice(0, 120)}`, 500);
-    }
-
-    // Record billing_events after profile update succeeds
-    await fetch(`${cfg.supabaseUrl}/rest/v1/billing_events`, {
-      method: 'POST',
-      headers: { ...dbHeaders, Prefer: 'return=minimal' },
-      body: JSON.stringify({
-        event_id: eventKey,
-        provider: 'google_play',
-        user_id: user.id,
-        event_type: `play.${body.purchaseType}.verified`,
-        plan_tier: mapped.planTier,
-        payload: playPayload,
-      }),
-    });
-
     await logApiUsage({
       userId: user.id,
       functionName: 'verify-play-purchase',
@@ -270,16 +284,26 @@ Deno.serve(async (req: Request): Promise<Response> => {
       latencyMs: Date.now() - startedAt,
     });
 
-    return jsonResponse({
-      success: true,
-      planTier: mapped.planTier,
-      planExpiresAt,
-      verified: true,
-    });
+    return jsonResponse(
+      {
+        success: true,
+        planTier: rpcData.planTier ?? mapped.planTier,
+        planExpiresAt,
+        verified: true,
+        alreadyRedeemed: Boolean(rpcData.duplicate),
+      },
+      200,
+      req,
+    );
   } catch (err) {
     return errorResponse(
-      err instanceof Error ? err.message : 'Failed to verify Google Play purchase.',
+      sanitizeClientError(
+        err instanceof Error ? err.message : null,
+        'Failed to verify Google Play purchase.',
+      ),
       502,
+      undefined,
+      req,
     );
   }
 });

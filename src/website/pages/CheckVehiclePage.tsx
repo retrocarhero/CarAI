@@ -46,7 +46,7 @@ import { supabase } from '../../lib/supabaseClient';
 import { formatUkVrm, isPlausibleUkVrm, normaliseVrm } from '../../lib/vrm';
 import { computeUnifiedVerdict } from '../../lib/vehicleVerdict';
 import type { CheckoutPlanId } from '../../lib/pricingCatalog';
-import type { AffiliateAttribution } from '../../lib/affiliate';
+import { trackPartnerFunnelEvent, type AffiliateAttribution } from '../../lib/affiliate';
 import { DossierScreen } from '../../components/DossierScreen';
 import { MileageChart } from '../../components/MileageChart';
 import { UkPlateBadge } from '../../components/UkPlateBadge';
@@ -174,11 +174,15 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
   const [watchlist, setWatchlist] = useState<TradeWatchlistItem[]>([]);
   const [paywallOpen, setPaywallOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
-  const [pendingPlan, setPendingPlan] = useState<CheckoutPlanId | null>(null);
+  const [pendingCheckout, setPendingCheckout] = useState<{
+    planId: CheckoutPlanId;
+    promoCode?: string;
+  } | null>(null);
   const [busyPlan, setBusyPlan] = useState<CheckoutPlanId | null>(null);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
   const [expandedMotIndex, setExpandedMotIndex] = useState<number | null>(0);
   const savedSnapshotRef = useRef<string | null>(null);
+  const autoUnlockedAfterCheckoutRef = useRef<string | null>(null);
 
   usePageMeta({
     title: formattedVrm
@@ -243,20 +247,21 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
 
   // Resume pending Stripe Checkout automatically after guest signs in
   useEffect(() => {
-    if (!user || !pendingPlan) return;
-    const next = pendingPlan;
-    setPendingPlan(null);
+    if (!user || !pendingCheckout) return;
+    const next = pendingCheckout;
+    setPendingCheckout(null);
     setAuthOpen(false);
-    setBusyPlan(next);
+    setBusyPlan(next.planId);
     setCheckoutError(null);
-    void startPlanUpgrade(next, {
+    void startPlanUpgrade(next.planId, {
       returnPath: validVrm ? `/check/${encodeURIComponent(normalisedVrm)}` : '/check',
+      promoCode: next.promoCode,
     })
       .catch((err) => {
         setCheckoutError(err instanceof Error ? err.message : 'Unable to start Stripe Checkout.');
       })
       .finally(() => setBusyPlan(null));
-  }, [user, pendingPlan, validVrm, normalisedVrm]);
+  }, [user, pendingCheckout, validVrm, normalisedVrm]);
 
   const runLiveLookup = useCallback(
     async (vrm: string) => {
@@ -281,6 +286,8 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
           setLookupError(
             vehicleData.errors[0]?.message || 'Vehicle not found in DVLA/DVSA records.',
           );
+        } else {
+          void trackPartnerFunnelEvent('free_check');
         }
 
         setItem((prev) =>
@@ -469,6 +476,7 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
     const make = item.vehicleData?.dvla?.make ?? item.vehicleData?.dvsa?.make;
     const year = item.vehicleData?.dvla?.yearOfManufacture;
     const ctx = buildOsintContext(item.vehicleData);
+    const attemptRequestId = `web:${vrm}:${Date.now()}`;
 
     setItem((prev) =>
       prev
@@ -483,7 +491,12 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
 
     const [provRes, salvRes, osintRes] = await Promise.allSettled([
       fetchVehicleProvenance(vrm, mileage, { mode: apiMode, make, yearOfManufacture: year }),
-      fetchVehicleSalvage(vrm, { mode: apiMode, make, yearOfManufacture: year }),
+      fetchVehicleSalvage(vrm, {
+        mode: apiMode,
+        make,
+        yearOfManufacture: year,
+        requestId: attemptRequestId,
+      }),
       searchVehicleOsint(
         { vrm, vehicleContext: ctx, includeFullGuide: true },
         { mode: apiMode },
@@ -519,8 +532,47 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
       };
     });
 
+    if (provRes.status === 'fulfilled' || salvRes.status === 'fulfilled') {
+      void trackPartnerFunnelEvent('report_delivered');
+    }
+
     void refreshBilling();
   }, [item, user?.id, planCaps, billing.unlockedVrms, apiMode, refreshBilling]);
+
+  // Automatically start paid report generation once server-verified Stripe entitlement arrives
+  // (NEVER grants access from ?checkout=success URL parameter alone)
+  useEffect(() => {
+    if (!checkoutSuccess || !user?.id || !item || !validVrm || isSnapshotView) return;
+    const hasVerifiedServerCredit =
+      billing.effectivePaid &&
+      (billing.buyerPassCredits > 0 ||
+        billing.planTier === 'trade_pro' ||
+        billing.unlockedVrms.includes(normalisedVrm));
+    if (!hasVerifiedServerCredit) return;
+    if (
+      item.stages.vehicle !== 'success' &&
+      item.stages.vehicle !== 'partial'
+    ) {
+      return;
+    }
+    if (item.stages.provenance !== 'idle' || item.stages.salvage !== 'idle') return;
+    const runKey = `${user.id}:${normalisedVrm}`;
+    if (autoUnlockedAfterCheckoutRef.current === runKey) return;
+    autoUnlockedAfterCheckoutRef.current = runKey;
+    void handleRunPaidChecks();
+  }, [
+    checkoutSuccess,
+    user?.id,
+    item,
+    validVrm,
+    isSnapshotView,
+    billing.effectivePaid,
+    billing.buyerPassCredits,
+    billing.planTier,
+    billing.unlockedVrms,
+    normalisedVrm,
+    handleRunPaidChecks,
+  ]);
 
   const handleRevalueMileage = useCallback(
     async (_itemId: string, actualMileage: number) => {
@@ -579,16 +631,17 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
     [user?.id, watchlist],
   );
 
-  const handleGuestSelectPlan = (planId: CheckoutPlanId) => {
+  const handleGuestSelectPlan = (planId: CheckoutPlanId, promoCode?: string) => {
     setCheckoutError(null);
     if (!user) {
-      setPendingPlan(planId);
+      setPendingCheckout({ planId, promoCode });
       setAuthOpen(true);
       return;
     }
     setBusyPlan(planId);
     void startPlanUpgrade(planId, {
       returnPath: validVrm ? `/check/${encodeURIComponent(normalisedVrm)}` : '/check',
+      promoCode,
     })
       .catch((err) => {
         setCheckoutError(err instanceof Error ? err.message : 'Unable to start Stripe Checkout.');
@@ -722,23 +775,54 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
         </div>
       </div>
 
-      {/* Checkout return banners */}
-      {checkoutSuccess && (
+      {/* Checkout return banners — access is ONLY granted after server-side webhook verification */}
+      {checkoutSuccess && user && (
         <div className="mx-auto mt-4 max-w-6xl px-4 sm:px-6 lg:px-8">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-950">
             <div className="flex items-start gap-2">
-              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
+              {billing.effectivePaid ? (
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
+              ) : (
+                <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-emerald-700" />
+              )}
               <span>
-                Payment confirmed. Once your credits appear below, click{' '}
-                <strong>Unlock Full Report</strong> to retrieve provenance, salvage &amp; valuation.
+                {billing.effectivePaid
+                  ? item?.stages.provenance === 'running'
+                    ? 'Payment verified on your account — generating your full vehicle report now…'
+                    : 'Payment verified on your account. Your full report credits are ready.'
+                  : 'Confirming your payment with Stripe… Credits are unlocked automatically once server verification completes.'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                billing.effectivePaid ? void handleRunPaidChecks() : void refreshBilling()
+              }
+              className="cursor-pointer rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800"
+            >
+              {billing.effectivePaid ? 'Unlock Full Report now' : 'Check payment status'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {(item?.provenanceError || item?.salvageError) && (
+        <div className="mx-auto mt-3 max-w-6xl px-4 sm:px-6 lg:px-8">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950 sm:text-sm">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+              <span>
+                One or more upstream data checks could not be completed. Missing checks are never
+                treated as clear, and if official provenance failed no report credit was deducted —
+                you can retry without purchasing again.
               </span>
             </div>
             <button
               type="button"
               onClick={() => void handleRunPaidChecks()}
-              className="cursor-pointer rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800"
+              className="cursor-pointer rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100"
             >
-              Unlock Full Report now
+              Retry failed checks
             </button>
           </div>
         </div>
@@ -1170,10 +1254,10 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
         open={authOpen}
         onClose={() => {
           setAuthOpen(false);
-          setPendingPlan(null);
+          setPendingCheckout(null);
         }}
         contextMessage={
-          pendingPlan
+          pendingCheckout
             ? `Sign in or create a free Car AI account to continue to Stripe Checkout and unlock ${formattedVrm}.`
             : `Sign in to save ${formattedVrm}, access AI top-3 checks, and unlock full provenance reports.`
         }

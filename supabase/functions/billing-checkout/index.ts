@@ -1,130 +1,246 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
-
-type CheckoutPlanId =
-  | 'buyer_pass'
-  | 'single_check'
-  | 'bundle_2'
-  | 'bundle_3'
-  | 'bundle_5'
-  | 'bundle_10'
-  | 'trade_pro';
+import {
+  checkUserRateLimit,
+  getSupabaseServerConfig,
+  logApiUsage,
+  requireAuthenticatedUser,
+  sanitizeClientError,
+} from '../_shared/auth.ts';
+import {
+  CONSUMER_PLAN_SPECS,
+  resolveSafeCheckoutRedirectUrl,
+  type ConsumerCheckoutPlanId,
+} from '../_shared/pricing.ts';
+import {
+  calculateRetailDiscountPence,
+  evaluateCampaignEligibility,
+  isRetailPartnerEligiblePackage,
+  resolveDeterministicAttributionSource,
+  resolveEffectiveDiscountRule,
+  type PartnerAgreementRecord,
+  type PartnerCampaignRecord,
+  type PartnerCreatorStatus,
+  type RetailPartnerPackageId,
+} from '../_shared/partnerProgramme.ts';
 
 interface CheckoutRequest {
-  plan: CheckoutPlanId;
+  plan: ConsumerCheckoutPlanId;
   successUrl?: string;
   cancelUrl?: string;
   affiliateCode?: string;
+  promoCode?: string;
 }
 
-interface PlanSpec {
-  planTier: 'buyer_pass' | 'trade_pro';
-  mode: 'payment' | 'subscription';
-  credits: number;
-  priceEnvKey: string;
-  fallbackPriceEnvKey?: string;
+interface ResolvedRetailPartnerAttribution {
+  creatorId: string;
+  campaignId: string;
+  agreementId: string;
+  agreementVersion: number;
+  attributionSource: 'promo_code' | 'referral_link' | 'account_attribution';
+  referralCode: string;
+  promoCodeUsed: string | null;
+  discountPence: number;
+  stripeCouponId: string | null;
+  stripePromotionCodeId: string | null;
 }
 
-const PLAN_SPECS: Record<CheckoutPlanId, PlanSpec> = {
-  single_check: {
-    planTier: 'buyer_pass',
-    mode: 'payment',
-    credits: 1,
-    priceEnvKey: 'STRIPE_PRICE_SINGLE_CHECK',
-  },
-  buyer_pass: {
-    planTier: 'buyer_pass',
-    mode: 'payment',
-    credits: 3,
-    priceEnvKey: 'STRIPE_PRICE_BUYER_PASS',
-  },
-  bundle_2: {
-    planTier: 'buyer_pass',
-    mode: 'payment',
-    credits: 2,
-    priceEnvKey: 'STRIPE_PRICE_BUNDLE_2',
-  },
-  bundle_3: {
-    planTier: 'buyer_pass',
-    mode: 'payment',
-    credits: 3,
-    priceEnvKey: 'STRIPE_PRICE_BUNDLE_3',
-  },
-  bundle_5: {
-    planTier: 'buyer_pass',
-    mode: 'payment',
-    credits: 5,
-    priceEnvKey: 'STRIPE_PRICE_BUNDLE_5',
-  },
-  bundle_10: {
-    planTier: 'buyer_pass',
-    mode: 'payment',
-    credits: 10,
-    priceEnvKey: 'STRIPE_PRICE_BUNDLE_10',
-  },
-  trade_pro: {
-    planTier: 'trade_pro',
-    mode: 'subscription',
-    credits: 0,
-    priceEnvKey: 'STRIPE_PRICE_TRADE_PRO',
-  },
-};
+async function resolveRetailPartnerAttribution(params: {
+  userId: string;
+  planId: ConsumerCheckoutPlanId;
+  explicitPromoCode?: string;
+  sessionAffiliateCode?: string;
+}): Promise<{ attribution: ResolvedRetailPartnerAttribution | null; promoError?: string }> {
+  // Strictly retail-only: trade_pro and any B2B products NEVER receive partner attribution or discounts
+  if (!isRetailPartnerEligiblePackage(params.planId, 'retail')) {
+    if (params.explicitPromoCode?.trim()) {
+      return {
+        attribution: null,
+        promoError: 'Creator promotional codes apply to retail consumer report packages only.',
+      };
+    }
+    return { attribution: null };
+  }
 
-interface SupabaseAuthUser {
-  id?: string;
-  email?: string;
-}
+  const cfg = getSupabaseServerConfig();
+  if (!cfg?.serviceKey) return { attribution: null };
+  const headers = {
+    apikey: cfg.serviceKey,
+    Authorization: `Bearer ${cfg.serviceKey}`,
+    Accept: 'application/json',
+  };
 
-async function getAuthenticatedUser(req: Request): Promise<SupabaseAuthUser | null> {
-  const authHeader = req.headers.get('Authorization')?.trim();
-  if (!authHeader?.toLowerCase().startsWith('bearer ')) return null;
+  // Fetch persisted account-level attribution (if within expiry window)
+  let accountRefCode: string | null = null;
+  const acctRes = await fetch(
+    `${cfg.supabaseUrl}/rest/v1/user_referral_attributions?user_id=eq.${encodeURIComponent(params.userId)}&limit=1`,
+    { headers },
+  ).catch(() => null);
+  if (acctRes?.ok) {
+    const rows = (await acctRes.json().catch(() => [])) as Array<{
+      referral_code?: string;
+      expires_at?: string;
+    }>;
+    if (rows[0]?.referral_code && rows[0].expires_at && Date.parse(rows[0].expires_at) > Date.now()) {
+      accountRefCode = rows[0].referral_code;
+    }
+  }
 
-  const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim().replace(/\/+$/, '');
-  const apiKey =
-    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() ||
-    Deno.env.get('SUPABASE_ANON_KEY')?.trim();
-  if (!supabaseUrl || !apiKey) return null;
-
-  const res = await fetch(`${supabaseUrl}/auth/v1/user`, {
-    method: 'GET',
-    headers: { Authorization: authHeader, apikey: apiKey },
+  const chosen = resolveDeterministicAttributionSource({
+    explicitPromoCode: params.explicitPromoCode,
+    sessionReferralCode: params.sessionAffiliateCode,
+    accountReferralCode: accountRefCode,
   });
-  if (!res.ok) return null;
-  const user = (await res.json().catch(() => null)) as SupabaseAuthUser | null;
-  return user?.id ? user : null;
+
+  if (!chosen.code || !chosen.source) {
+    return { attribution: null };
+  }
+
+  // Lookup partner campaign by promo_code or referral_code
+  const campRes = await fetch(
+    `${cfg.supabaseUrl}/rest/v1/partner_campaigns?or=(promo_code.eq.${encodeURIComponent(chosen.code)},referral_code.eq.${encodeURIComponent(chosen.code)})&limit=1`,
+    { headers },
+  ).catch(() => null);
+  const camps = campRes?.ok ? ((await campRes.json().catch(() => [])) as PartnerCampaignRecord[]) : [];
+  const campaign = camps[0];
+
+  if (!campaign) {
+    if (chosen.source === 'promo_code') {
+      return { attribution: null, promoError: 'Promotional code is not valid.' };
+    }
+    return { attribution: null };
+  }
+
+  const [creatorRes, agreementRes, priorPurchaseRes] = await Promise.all([
+    fetch(
+      `${cfg.supabaseUrl}/rest/v1/partner_creators?id=eq.${encodeURIComponent(campaign.creator_id)}&select=id,user_id,status&limit=1`,
+      { headers },
+    ),
+    fetch(
+      `${cfg.supabaseUrl}/rest/v1/partner_agreements?creator_id=eq.${encodeURIComponent(campaign.creator_id)}&status=eq.active&order=version.desc&limit=1`,
+      { headers },
+    ),
+    fetch(
+      `${cfg.supabaseUrl}/rest/v1/billing_events?select=event_id&user_id=eq.${encodeURIComponent(params.userId)}&event_type=in.(checkout.session.completed,checkout.session.async_payment_succeeded)&limit=1`,
+      { headers },
+    ),
+  ]);
+
+  const creators = creatorRes.ok
+    ? ((await creatorRes.json().catch(() => [])) as Array<{
+        id: string;
+        user_id: string | null;
+        status: PartnerCreatorStatus;
+      }>)
+    : [];
+  const creator = creators[0];
+  if (!creator) return { attribution: null };
+
+  // Block self-referral
+  if (creator.user_id && creator.user_id === params.userId) {
+    if (chosen.source === 'promo_code') {
+      return { attribution: null, promoError: 'Creators cannot redeem their own partner code.' };
+    }
+    return { attribution: null };
+  }
+
+  const agreements = agreementRes.ok
+    ? ((await agreementRes.json().catch(() => [])) as PartnerAgreementRecord[])
+    : [];
+  const agreement = agreements[0] ?? null;
+
+  const priorRows = priorPurchaseRes.ok ? ((await priorPurchaseRes.json().catch(() => [])) as unknown[]) : [];
+  const isFirstRetailPurchase = priorRows.length === 0;
+
+  const eligibility = evaluateCampaignEligibility({
+    packageId: params.planId,
+    creatorStatus: creator.status,
+    agreement,
+    campaign,
+    isFirstRetailPurchase,
+    context: 'retail',
+  });
+
+  if (!eligibility.eligible || !agreement) {
+    if (chosen.source === 'promo_code') {
+      return { attribution: null, promoError: eligibility.reason || 'Promotional code not eligible.' };
+    }
+    return { attribution: null };
+  }
+
+  const spec = CONSUMER_PLAN_SPECS[params.planId];
+  const discountRule = resolveEffectiveDiscountRule({
+    packageId: params.planId as RetailPartnerPackageId,
+    agreement,
+    campaign,
+  });
+  const discountPence = calculateRetailDiscountPence(
+    spec.pricePence,
+    discountRule.discountType,
+    discountRule.discountValue,
+  );
+
+  return {
+    attribution: {
+      creatorId: creator.id,
+      campaignId: campaign.id,
+      agreementId: agreement.id,
+      agreementVersion: agreement.version,
+      attributionSource: chosen.source,
+      referralCode: campaign.referral_code,
+      promoCodeUsed: chosen.source === 'promo_code' ? chosen.code : campaign.promo_code ?? null,
+      discountPence,
+      stripeCouponId: campaign.stripe_coupon_id ?? null,
+      stripePromotionCodeId: campaign.stripe_promotion_code_id ?? null,
+    },
+  };
 }
 
 /**
- * Creates a Stripe Checkout Session for Web users upgrading to Buyer Pass or Trade Pro.
- * Required Supabase Edge Function secrets:
- *  - STRIPE_SECRET_KEY (sk_test_... or sk_live_...)
- *  - STRIPE_PRICE_BUYER_PASS (price_...)
- *  - STRIPE_PRICE_TRADE_PRO (price_...)
+ * Hardened consumer Stripe Checkout session creator with Retail Partner Programme support:
+ * - Authoritative server-side pricing & credit spec (`CONSUMER_PLAN_SPECS`).
+ * - Strict retail-only partner attribution & server-validated discount eligibility.
+ * - Prevents discount stacking (when a creator Stripe coupon/promo applies, disables manual promo input).
+ * - Strict redirect origin allowlist (`resolveSafeCheckoutRedirectUrl`).
  */
 Deno.serve(async (req: Request): Promise<Response> => {
   const preflight = handleCorsPreflight(req);
   if (preflight) return preflight;
 
   if (req.method !== 'POST') {
-    return errorResponse('Method not allowed. Use POST.', 405);
+    return errorResponse('Method not allowed. Use POST.', 405, undefined, req);
   }
 
-  const user = await getAuthenticatedUser(req);
-  if (!user?.id) {
-    return errorResponse('Sign in first to upgrade your Car AI plan.', 401);
+  const startedAt = Date.now();
+  const auth = await requireAuthenticatedUser(req);
+  if (!auth.ok) {
+    return errorResponse('Sign in first to purchase a Car AI report bundle.', 401, undefined, req);
+  }
+  const user = auth.user;
+
+  const withinLimit = await checkUserRateLimit(user.id, 'billing-checkout', 20, { failClosed: true });
+  if (!withinLimit) {
+    return errorResponse(
+      'Too many checkout attempts. Please wait a few minutes before retrying.',
+      429,
+      undefined,
+      req,
+    );
   }
 
   let body: CheckoutRequest;
   try {
     body = (await req.json()) as CheckoutRequest;
   } catch {
-    return errorResponse('Invalid JSON request body.', 400);
+    return errorResponse('Invalid JSON request body.', 400, undefined, req);
   }
 
-  const spec = PLAN_SPECS[body.plan];
+  const spec = CONSUMER_PLAN_SPECS[body.plan];
   if (!spec) {
     return errorResponse(
-      'Specify plan as "single_check", "buyer_pass", "bundle_2", "bundle_3", "bundle_5", "bundle_10", or "trade_pro".',
+      'Specify a valid plan ("single_check", "bundle_2", "bundle_3", "buyer_pass", "bundle_5", "bundle_10", or "trade_pro").',
       400,
+      undefined,
+      req,
     );
   }
 
@@ -135,48 +251,95 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   if (!stripeSecret || !priceId) {
     return errorResponse(
-      `Stripe Checkout is not configured yet (missing ${
-        !stripeSecret ? 'STRIPE_SECRET_KEY' : spec.priceEnvKey
-      } in Supabase Edge Function secrets).`,
+      'Stripe Checkout is temporarily unavailable due to incomplete server payment configuration.',
       503,
+      undefined,
+      req,
     );
   }
 
-  const origin = req.headers.get('origin') || 'http://localhost:5173';
-  const successUrl =
-    body.successUrl?.startsWith('http')
-      ? body.successUrl
-      : `${origin}/?checkout=success&plan=${spec.planTier}`;
-  const cancelUrl =
-    body.cancelUrl?.startsWith('http') ? body.cancelUrl : `${origin}/?checkout=cancelled`;
+  // Keep live consumer payments fail-closed during pre-launch testing unless explicitly enabled
+  const isLiveStripeKey =
+    stripeSecret.startsWith('sk_live_') || stripeSecret.startsWith('rk_live_');
+  const consumerLiveEnabled =
+    Deno.env.get('CONSUMER_LIVE_BILLING_ENABLED')?.trim().toLowerCase() === 'true';
+  if (isLiveStripeKey && !consumerLiveEnabled) {
+    return errorResponse(
+      'Live consumer payments are currently disabled during pre-launch testing. No charge was created.',
+      503,
+      undefined,
+      req,
+    );
+  }
+
+  const { attribution, promoError } = await resolveRetailPartnerAttribution({
+    userId: user.id,
+    planId: body.plan,
+    explicitPromoCode: body.promoCode,
+    sessionAffiliateCode: body.affiliateCode,
+  });
+
+  if (promoError) {
+    return errorResponse(promoError, 400, undefined, req);
+  }
+
+  const reqOrigin = req.headers.get('origin');
+  const successUrl = resolveSafeCheckoutRedirectUrl(
+    body.successUrl,
+    reqOrigin,
+    `/account?checkout=success&plan=${encodeURIComponent(spec.id)}`,
+  );
+  const cancelUrl = resolveSafeCheckoutRedirectUrl(
+    body.cancelUrl,
+    reqOrigin,
+    `/pricing?checkout=cancelled`,
+  );
 
   const mode = spec.mode;
   const form = new URLSearchParams();
   form.set('mode', mode);
-  form.set('allow_promotion_codes', 'true');
   form.set('line_items[0][price]', priceId);
   form.set('line_items[0][quantity]', '1');
   form.set('success_url', successUrl);
   form.set('cancel_url', cancelUrl);
   form.set('client_reference_id', user.id);
-  const rawAffiliate = typeof body.affiliateCode === 'string' ? body.affiliateCode.trim().toUpperCase() : '';
-  const safeAffiliate = /^[A-Z0-9_-]{2,32}$/.test(rawAffiliate) ? rawAffiliate : '';
 
+  // Prevent discount stacking: if an approved creator campaign applies a synced Stripe discount,
+  // apply ONLY that single authoritative discount and do NOT enable allow_promotion_codes.
+  if (attribution?.stripePromotionCodeId) {
+    form.set('discounts[0][promotion_code]', attribution.stripePromotionCodeId);
+  } else if (attribution?.stripeCouponId) {
+    form.set('discounts[0][coupon]', attribution.stripeCouponId);
+  } else if (isRetailPartnerEligiblePackage(body.plan, 'retail')) {
+    form.set('allow_promotion_codes', 'true');
+  }
+
+  form.set('metadata[context]', isRetailPartnerEligiblePackage(body.plan, 'retail') ? 'retail' : 'subscription');
   form.set('metadata[user_id]', user.id);
   form.set('metadata[plan_tier]', spec.planTier);
-  form.set('metadata[bundle_id]', body.plan);
-  if (safeAffiliate) {
-    form.set('metadata[affiliate_code]', safeAffiliate);
+  form.set('metadata[bundle_id]', spec.id);
+  form.set('metadata[expected_price_pence]', String(spec.pricePence));
+
+  if (attribution) {
+    form.set('metadata[affiliate_code]', attribution.referralCode);
+    form.set('metadata[partner_creator_id]', attribution.creatorId);
+    form.set('metadata[partner_campaign_id]', attribution.campaignId);
+    form.set('metadata[partner_agreement_id]', attribution.agreementId);
+    form.set('metadata[partner_agreement_version]', String(attribution.agreementVersion));
+    form.set('metadata[attribution_source]', attribution.attributionSource);
+    form.set('metadata[expected_discount_pence]', String(attribution.discountPence));
+    if (attribution.promoCodeUsed) {
+      form.set('metadata[promo_code_used]', attribution.promoCodeUsed);
+    }
   }
+
   if (spec.credits > 0) {
     form.set('metadata[credits]', String(spec.credits));
   }
   if (mode === 'subscription') {
     form.set('subscription_data[metadata][user_id]', user.id);
     form.set('subscription_data[metadata][plan_tier]', spec.planTier);
-    if (safeAffiliate) {
-      form.set('subscription_data[metadata][affiliate_code]', safeAffiliate);
-    }
+    form.set('subscription_data[metadata][bundle_id]', spec.id);
   }
   if (user.email) {
     form.set('customer_email', user.email);
@@ -197,16 +360,57 @@ Deno.serve(async (req: Request): Promise<Response> => {
     error?: { message?: string };
   } | null;
 
+  // Record checkout_started funnel event for attributed retail checkouts
+  const cfg = getSupabaseServerConfig();
+  if (stripeRes.ok && attribution && cfg?.serviceKey) {
+    await fetch(`${cfg.supabaseUrl}/rest/v1/partner_funnel_events`, {
+      method: 'POST',
+      headers: {
+        apikey: cfg.serviceKey,
+        Authorization: `Bearer ${cfg.serviceKey}`,
+        'Content-Type': 'application/json',
+        Prefer: 'return=minimal',
+      },
+      body: JSON.stringify({
+        creator_id: attribution.creatorId,
+        campaign_id: attribution.campaignId,
+        referral_code: attribution.referralCode,
+        user_id: user.id,
+        event_type: 'checkout_started',
+        package_id: spec.id,
+      }),
+    }).catch(() => {});
+  }
+
+  await logApiUsage({
+    userId: user.id,
+    functionName: 'billing-checkout',
+    provider: 'stripe',
+    statusCode: stripeRes.ok ? 200 : stripeRes.status,
+    latencyMs: Date.now() - startedAt,
+    estCostPence: 0,
+  });
+
   if (!stripeRes.ok || !payload?.url) {
     return errorResponse(
-      payload?.error?.message || `Stripe returned HTTP ${stripeRes.status}`,
+      sanitizeClientError(
+        payload?.error?.message,
+        'Unable to create Stripe Checkout session right now.',
+      ),
       502,
+      undefined,
+      req,
     );
   }
 
-  return jsonResponse({
-    success: true,
-    sessionId: payload.id,
-    url: payload.url,
-  });
+  return jsonResponse(
+    {
+      success: true,
+      sessionId: payload.id,
+      url: payload.url,
+      appliedDiscountPence: attribution?.discountPence ?? 0,
+    },
+    200,
+    req,
+  );
 });

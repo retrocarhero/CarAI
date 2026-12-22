@@ -117,6 +117,24 @@ export type VehicleLookupRequest =
   | VehicleLookupSingleRequest
   | VehicleLookupBatchRequest;
 
+export type SupplierCheckStatus =
+  | 'verified_clear'
+  | 'verified_adverse'
+  | 'partial'
+  | 'unavailable'
+  | 'supplier_timeout'
+  | 'invalid_response'
+  | 'not_performed';
+
+export interface SupplierProvenanceMeta {
+  provider: string;
+  endpoint: string;
+  retrievedAt: string;
+  sourceRef?: string | null;
+  cached: boolean;
+  schemaValid: boolean;
+}
+
 export interface VehicleLookupResponse {
   vrm: string;
   normalisedVrm: string;
@@ -124,6 +142,10 @@ export interface VehicleLookupResponse {
   dvsa: DvsaMotHistoryRecord | null;
   redFlags: RedFlagAlert[];
   errors: SourceError[];
+  checkStatuses?: {
+    dvla: SupplierCheckStatus;
+    dvsa: SupplierCheckStatus;
+  };
   fetchedAt: string;
 }
 
@@ -316,8 +338,11 @@ export interface SalvageCheckResponse {
   cached: boolean;
   salvageFound: boolean;
   records: SalvageRecord[];
+  checkStatus?: SupplierCheckStatus;
+  provenanceMeta?: SupplierProvenanceMeta;
   checkedAt?: string;
   sandboxMode?: boolean;
+  creditRefunded?: boolean;
   error?: string;
 }
 
@@ -448,6 +473,19 @@ export interface VehicleProvenanceResponse {
   sandboxBlockedRealPlate?: boolean;
   provenance: VehicleProvenanceData | null;
   valuation: VehicleValuationData | null;
+  checkStatuses?: {
+    finance: SupplierCheckStatus;
+    stolen: SupplierCheckStatus;
+    writeOff: SupplierCheckStatus;
+    scrapped: SupplierCheckStatus;
+    highRisk: SupplierCheckStatus;
+    valuation: SupplierCheckStatus;
+  };
+  provenanceMeta?: {
+    provenance?: SupplierProvenanceMeta;
+    valuation?: SupplierProvenanceMeta;
+  };
+  creditRefunded?: boolean;
   errors: string[];
   checkedAt?: string;
   error?: string;

@@ -1,5 +1,11 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
-import { checkUserRateLimit, logApiUsage, requireAuthenticatedUser } from '../_shared/auth.ts';
+import {
+  checkOperationalSpendCap,
+  checkUserRateLimit,
+  logApiUsage,
+  requireAuthenticatedUser,
+  sanitizeClientError,
+} from '../_shared/auth.ts';
 import type {
   ExtractedPlate,
   ExtractPlatesRequest,
@@ -76,14 +82,31 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return errorResponse(auth.message, auth.status);
   }
 
-  const withinLimit = await checkUserRateLimit(auth.user.id, 'extract-plates', 60);
+  const withinLimit = await checkUserRateLimit(auth.user.id, 'extract-plates', 60, {
+    failClosed: true,
+  });
   if (!withinLimit) {
-    return errorResponse('Hourly camera OCR scan limit exceeded. Please try again shortly.', 429);
+    return errorResponse(
+      'Hourly camera OCR scan limit exceeded. Please try again shortly.',
+      429,
+      undefined,
+      req,
+    );
+  }
+
+  const spendGuard = await checkOperationalSpendCap(1);
+  if (!spendGuard.allowed) {
+    return errorResponse(
+      spendGuard.reason || 'Camera OCR scanning is temporarily paused.',
+      503,
+      undefined,
+      req,
+    );
   }
 
   const geminiApiKey = Deno.env.get('GEMINI_API_KEY');
   if (!geminiApiKey) {
-    return errorResponse('Server misconfiguration: GEMINI_API_KEY is not set.', 500);
+    return errorResponse('Server misconfiguration: OCR service is not configured.', 503, undefined, req);
   }
 
   let body: ExtractPlatesRequest;
@@ -204,7 +227,10 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
     return jsonResponse(response);
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Unexpected OCR extraction error';
-    return errorResponse(message, 502);
+    const message = sanitizeClientError(
+      err instanceof Error ? err.message : null,
+      'Unexpected OCR extraction error',
+    );
+    return errorResponse(message, 502, undefined, req);
   }
 });

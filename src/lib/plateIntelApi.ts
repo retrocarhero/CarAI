@@ -91,6 +91,99 @@ export interface ApiConnectionInfo {
   isLiveConfigured: boolean;
   functionsBaseUrl: string | null;
   defaultMode: ApiMode;
+  mockModeAllowed: boolean;
+}
+
+export interface ApiEnvLike {
+  PROD?: boolean;
+  VITE_API_BASE_URL?: string;
+  VITE_SUPABASE_URL?: string;
+  VITE_ALLOW_DEMO_MODE?: string;
+}
+
+/**
+ * Production builds NEVER allow silent mock/synthetic vehicle data fallback.
+ * Mock mode is strictly limited to non-production builds or builds where
+ * `VITE_ALLOW_DEMO_MODE=true` is explicitly configured.
+ */
+export function isMockModeAllowed(env: ApiEnvLike = import.meta.env): boolean {
+  if (env.PROD) {
+    return env.VITE_ALLOW_DEMO_MODE === 'true';
+  }
+  return true;
+}
+
+/**
+ * Resolves the Edge Function base URL from public Vite env vars.
+ * NEVER falls back to `'mock'` when live configuration is missing — missing
+ * production config must fail cleanly with a controlled error rather than
+ * returning fabricated vehicle records.
+ */
+export function resolveApiConnectionInfo(env: ApiEnvLike = import.meta.env): ApiConnectionInfo {
+  const mockModeAllowed = isMockModeAllowed(env);
+  const customBase = env.VITE_API_BASE_URL?.trim().replace(/\/+$/, '');
+  if (customBase) {
+    return {
+      isLiveConfigured: true,
+      functionsBaseUrl: customBase,
+      defaultMode: 'live',
+      mockModeAllowed,
+    };
+  }
+
+  const supabaseUrl = normaliseSupabaseUrl(env.VITE_SUPABASE_URL);
+  if (supabaseUrl) {
+    return {
+      isLiveConfigured: true,
+      functionsBaseUrl: `${supabaseUrl}/functions/v1`,
+      defaultMode: 'live',
+      mockModeAllowed,
+    };
+  }
+
+  return {
+    isLiveConfigured: false,
+    functionsBaseUrl: null,
+    defaultMode: 'live',
+    mockModeAllowed,
+  };
+}
+
+export function getApiConnectionInfo(): ApiConnectionInfo {
+  return resolveApiConnectionInfo(import.meta.env);
+}
+
+export function loadSavedApiMode(env: ApiEnvLike = import.meta.env): ApiMode {
+  const info = resolveApiConnectionInfo(env);
+  if (!info.mockModeAllowed) return 'live';
+  if (!info.isLiveConfigured) return 'live';
+
+  if (typeof window === 'undefined') return 'live';
+  const saved = window.localStorage.getItem(MODE_STORAGE_KEY);
+  if (saved === 'live' || saved === 'mock') return saved;
+  return 'live';
+}
+
+export function saveApiMode(mode: ApiMode, env: ApiEnvLike = import.meta.env): void {
+  if (typeof window === 'undefined') return;
+  if (mode === 'mock' && !isMockModeAllowed(env)) {
+    window.localStorage.setItem(MODE_STORAGE_KEY, 'live');
+    return;
+  }
+  window.localStorage.setItem(MODE_STORAGE_KEY, mode);
+}
+
+function assertEffectiveMode(requested?: ApiMode): ApiMode {
+  const mode = requested ?? loadSavedApiMode();
+  if (mode === 'mock' && !isMockModeAllowed()) {
+    throw new PlateIntelApiError({
+      source: 'dvla',
+      message:
+        'Demo/mock vehicle data is disabled in production. Use a live vehicle check or view /sample-report.',
+      retryable: false,
+    });
+  }
+  return mode;
 }
 
 export class PlateIntelApiError extends Error {
@@ -128,53 +221,6 @@ export class PlateIntelApiError extends Error {
       retryable: this.retryable,
     };
   }
-}
-
-/**
- * Resolves the Edge Function base URL from public Vite env vars.
- * Supports either:
- *  - VITE_API_BASE_URL (e.g. "/api" or "http://127.0.0.1:54321/functions/v1")
- *  - VITE_SUPABASE_URL (automatically resolves to "<url>/functions/v1")
- */
-export function getApiConnectionInfo(): ApiConnectionInfo {
-  const customBase = import.meta.env.VITE_API_BASE_URL?.trim().replace(/\/+$/, '');
-  if (customBase) {
-    return {
-      isLiveConfigured: true,
-      functionsBaseUrl: customBase,
-      defaultMode: 'live',
-    };
-  }
-
-  const supabaseUrl = normaliseSupabaseUrl(import.meta.env.VITE_SUPABASE_URL);
-  if (supabaseUrl) {
-    return {
-      isLiveConfigured: true,
-      functionsBaseUrl: `${supabaseUrl}/functions/v1`,
-      defaultMode: 'live',
-    };
-  }
-
-  return {
-    isLiveConfigured: false,
-    functionsBaseUrl: null,
-    defaultMode: 'mock',
-  };
-}
-
-export function loadSavedApiMode(): ApiMode {
-  const info = getApiConnectionInfo();
-  if (!info.isLiveConfigured) return 'mock';
-
-  if (typeof window === 'undefined') return info.defaultMode;
-  const saved = window.localStorage.getItem(MODE_STORAGE_KEY);
-  if (saved === 'live' || saved === 'mock') return saved;
-  return info.defaultMode;
-}
-
-export function saveApiMode(mode: ApiMode): void {
-  if (typeof window === 'undefined') return;
-  window.localStorage.setItem(MODE_STORAGE_KEY, mode);
 }
 
 interface InvokeOptions {
@@ -335,7 +381,7 @@ export async function extractPlates(
   payload: ExtractPlatesRequest,
   options?: { fileName?: string; mode?: ApiMode },
 ): Promise<ExtractPlatesResponse> {
-  const mode = options?.mode ?? loadSavedApiMode();
+  const mode = assertEffectiveMode(options?.mode);
   if (mode === 'mock') {
     return extractPlatesMock(payload, options?.fileName);
   }
@@ -358,7 +404,7 @@ export async function lookupVehicle(
   vrm: string,
   options?: { mode?: ApiMode },
 ): Promise<VehicleLookupResponse> {
-  const mode = options?.mode ?? loadSavedApiMode();
+  const mode = assertEffectiveMode(options?.mode);
   if (mode === 'mock') {
     return lookupVehicleMock(vrm);
   }
@@ -381,7 +427,7 @@ export async function lookupVehicleBatch(
   vrms: string[],
   options?: { mode?: ApiMode },
 ): Promise<VehicleLookupBatchResponse> {
-  const mode = options?.mode ?? loadSavedApiMode();
+  const mode = assertEffectiveMode(options?.mode);
   if (mode === 'mock') {
     const results = await Promise.all(vrms.map((v) => lookupVehicleMock(v)));
     return {
@@ -408,7 +454,7 @@ export async function searchVehicleOsint(
   request: VehicleOsintRequest,
   options?: { mode?: ApiMode },
 ): Promise<VehicleOsintResponse> {
-  const mode = options?.mode ?? loadSavedApiMode();
+  const mode = assertEffectiveMode(options?.mode);
   if (mode === 'mock') {
     return searchVehicleOsintMock(request);
   }
@@ -441,7 +487,7 @@ export async function fetchQuickTop3Checks(
   request: Pick<VehicleOsintRequest, 'vrm' | 'vehicleContext'>,
   options?: { mode?: ApiMode },
 ): Promise<string[]> {
-  const mode = options?.mode ?? loadSavedApiMode();
+  const mode = assertEffectiveMode(options?.mode);
   if (mode === 'mock') {
     const mock = await searchVehicleOsintMock({ ...request, includeFullGuide: false });
     return mock.top_3_checks ?? [];

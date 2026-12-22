@@ -3,6 +3,7 @@ import type {
   SalvageCheckResponse,
   SalvageRecord,
 } from '../types/plateIntel';
+import { isMockModeAllowed } from './plateIntelApi';
 import { supabase } from './supabaseClient';
 import { normaliseVrm } from './vrm';
 
@@ -27,6 +28,8 @@ function getMockSalvageResponse(vrm: string): SalvageCheckResponse {
       vrm,
       cached: false,
       salvageFound: true,
+      isDemoData: true,
+      checkStatus: 'verified_adverse',
       checkedAt: new Date().toISOString(),
       records: [
         {
@@ -48,6 +51,8 @@ function getMockSalvageResponse(vrm: string): SalvageCheckResponse {
     vrm,
     cached: false,
     salvageFound: false,
+    isDemoData: true,
+    checkStatus: 'verified_clear',
     checkedAt: new Date().toISOString(),
     records: [],
   };
@@ -64,6 +69,7 @@ export async function fetchVehicleSalvage(
     vin?: string;
     make?: string;
     yearOfManufacture?: number;
+    requestId?: string;
   },
 ): Promise<SalvageCheckResponse> {
   const normalized = normaliseVrm(vrm);
@@ -72,13 +78,17 @@ export async function fetchVehicleSalvage(
   }
 
   if (options?.mode === 'mock') {
+    if (!isMockModeAllowed()) {
+      throw new SalvageCheckError('Demo salvage data is disabled in production.', 403);
+    }
     await new Promise((r) => setTimeout(r, 380));
     return getMockSalvageResponse(normalized);
   }
 
   if (!supabase) {
     throw new SalvageCheckError(
-      'Supabase client is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in .env.local.',
+      'Live vehicle intelligence backend is not configured. Please try again later.',
+      503,
     );
   }
 
@@ -90,6 +100,7 @@ export async function fetchVehicleSalvage(
         ...(options?.vin ? { vin: options.vin } : {}),
         ...(options?.make ? { make: options.make } : {}),
         ...(options?.yearOfManufacture ? { yearOfManufacture: options.yearOfManufacture } : {}),
+        ...(options?.requestId ? { requestId: options.requestId } : {}),
       },
     },
   );

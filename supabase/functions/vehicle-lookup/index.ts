@@ -5,6 +5,7 @@ import {
   hashClientIp,
   logApiUsage,
   requireAuthenticatedUser,
+  sanitizeClientError,
 } from '../_shared/auth.ts';
 import { getDvsaAccessToken } from '../_shared/dvsaAuth.ts';
 import { resolveUserEntitlement } from '../_shared/entitlements.ts';
@@ -17,6 +18,7 @@ import type {
   MotDefectType,
   MotTestRecord,
   SourceError,
+  SupplierCheckStatus,
   VehicleLookupBatchResponse,
   VehicleLookupRequest,
   VehicleLookupResponse,
@@ -29,6 +31,7 @@ const DVSA_MOT_BASE_URL =
   'https://history.mot.api.gov.uk/v1/trade/vehicles/registration';
 
 const MAX_BATCH_SIZE = 20;
+const UPSTREAM_TIMEOUT_MS = 12_000;
 
 interface RawDvlaResponse {
   registrationNumber?: string;
@@ -168,63 +171,124 @@ function mapDvsaRecord(raw: RawDvsaResponse, fallbackVrm: string): DvsaMotHistor
 async function fetchDvlaVes(vrm: string): Promise<DvlaVehicleRecord> {
   const apiKey = Deno.env.get('DVLA_API_KEY');
   if (!apiKey) {
-    throw Object.assign(new Error('DVLA_API_KEY is not configured'), { statusCode: 500 });
+    throw Object.assign(new Error('DVLA VES credentials are not configured.'), {
+      statusCode: 503,
+      checkStatus: 'unavailable' as SupplierCheckStatus,
+    });
   }
 
   const dvlaUrl = Deno.env.get('DVLA_API_URL')?.trim() || DEFAULT_DVLA_VES_URL;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
 
-  const res = await fetch(dvlaUrl, {
-    method: 'POST',
-    headers: {
-      'x-api-key': apiKey,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ registrationNumber: vrm }),
-  });
+  try {
+    const res = await fetch(dvlaUrl, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'x-api-key': apiKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ registrationNumber: vrm }),
+    });
 
-  const payload = (await res.json().catch(() => ({}))) as RawDvlaResponse;
-  if (!res.ok) {
-    const detail =
-      res.status === 403
-        ? 'DVLA VES returned HTTP 403 (check that DVLA_API_KEY is a Production key, or set DVLA_API_URL for UAT)'
-        : payload.errors?.[0]?.detail ??
-          payload.errors?.[0]?.title ??
-          `DVLA VES returned HTTP ${res.status}`;
-    throw Object.assign(new Error(detail), { statusCode: res.status });
+    const payload = (await res.json().catch(() => null)) as RawDvlaResponse | null;
+    if (!res.ok) {
+      const detail =
+        res.status === 403
+          ? 'DVLA VES returned HTTP 403 (verify DVLA production credentials).'
+          : sanitizeClientError(
+              payload?.errors?.[0]?.detail ?? payload?.errors?.[0]?.title,
+              `DVLA VES returned HTTP ${res.status}`,
+            );
+      throw Object.assign(new Error(detail), {
+        statusCode: res.status,
+        checkStatus: 'unavailable' as SupplierCheckStatus,
+      });
+    }
+
+    if (!payload || typeof payload !== 'object' || (!payload.registrationNumber && !payload.make)) {
+      throw Object.assign(new Error('DVLA VES returned an invalid or empty vehicle payload.'), {
+        statusCode: 502,
+        checkStatus: 'invalid_response' as SupplierCheckStatus,
+      });
+    }
+
+    return mapDvlaRecord(payload, vrm);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw Object.assign(new Error('DVLA VES request timed out.'), {
+        statusCode: 504,
+        checkStatus: 'supplier_timeout' as SupplierCheckStatus,
+      });
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
   }
-
-  return mapDvlaRecord(payload, vrm);
 }
 
 async function fetchDvsaMot(vrm: string, retryOn401 = true): Promise<DvsaMotHistoryRecord> {
   const apiKey = Deno.env.get('DVSA_API_KEY');
   if (!apiKey) {
-    throw Object.assign(new Error('DVSA_API_KEY is not configured'), { statusCode: 500 });
+    throw Object.assign(new Error('DVSA MOT credentials are not configured.'), {
+      statusCode: 503,
+      checkStatus: 'unavailable' as SupplierCheckStatus,
+    });
   }
 
   const accessToken = await getDvsaAccessToken(!retryOn401);
   const url = `${DVSA_MOT_BASE_URL}/${encodeURIComponent(vrm)}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
 
-  const res = await fetch(url, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'X-API-Key': apiKey,
-      Accept: 'application/json',
-    },
-  });
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'X-API-Key': apiKey,
+        Accept: 'application/json',
+      },
+    });
 
-  if (res.status === 401 && retryOn401) {
-    return fetchDvsaMot(vrm, false);
+    if (res.status === 401 && retryOn401) {
+      clearTimeout(timer);
+      return fetchDvsaMot(vrm, false);
+    }
+
+    const payload = (await res.json().catch(() => null)) as RawDvsaResponse | null;
+    if (!res.ok) {
+      const detail = sanitizeClientError(
+        payload?.errorMessage,
+        `DVSA MOT API returned HTTP ${res.status}`,
+      );
+      throw Object.assign(new Error(detail), {
+        statusCode: res.status,
+        checkStatus: 'unavailable' as SupplierCheckStatus,
+      });
+    }
+
+    if (!payload || typeof payload !== 'object' || (!payload.registration && !payload.make && !Array.isArray(payload.motTests))) {
+      throw Object.assign(new Error('DVSA MOT API returned an invalid or empty payload.'), {
+        statusCode: 502,
+        checkStatus: 'invalid_response' as SupplierCheckStatus,
+      });
+    }
+
+    return mapDvsaRecord(payload, vrm);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw Object.assign(new Error('DVSA MOT API request timed out.'), {
+        statusCode: 504,
+        checkStatus: 'supplier_timeout' as SupplierCheckStatus,
+      });
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
   }
-
-  const payload = (await res.json().catch(() => ({}))) as RawDvsaResponse;
-  if (!res.ok) {
-    const detail = payload.errorMessage ?? `DVSA MOT API returned HTTP ${res.status}`;
-    throw Object.assign(new Error(detail), { statusCode: res.status });
-  }
-
-  return mapDvsaRecord(payload, vrm);
 }
 
 async function lookupSingleVehicle(rawVrm: string): Promise<VehicleLookupResponse> {
@@ -238,11 +302,15 @@ async function lookupSingleVehicle(rawVrm: string): Promise<VehicleLookupRespons
 
   let dvla: DvlaVehicleRecord | null = null;
   let dvsa: DvsaMotHistoryRecord | null = null;
+  let dvlaStatus: SupplierCheckStatus = 'unavailable';
+  let dvsaStatus: SupplierCheckStatus = 'unavailable';
 
   if (dvlaResult.status === 'fulfilled') {
     dvla = dvlaResult.value;
+    dvlaStatus = dvla.markedForExport ? 'verified_adverse' : 'verified_clear';
   } else {
-    const err = dvlaResult.reason as Error & { statusCode?: number };
+    const err = dvlaResult.reason as Error & { statusCode?: number; checkStatus?: SupplierCheckStatus };
+    dvlaStatus = err?.checkStatus ?? 'unavailable';
     errors.push({
       source: 'dvla',
       message: err?.message ?? 'DVLA VES lookup failed',
@@ -252,8 +320,10 @@ async function lookupSingleVehicle(rawVrm: string): Promise<VehicleLookupRespons
 
   if (dvsaResult.status === 'fulfilled') {
     dvsa = dvsaResult.value;
+    dvsaStatus = 'verified_clear';
   } else {
-    const err = dvsaResult.reason as Error & { statusCode?: number };
+    const err = dvsaResult.reason as Error & { statusCode?: number; checkStatus?: SupplierCheckStatus };
+    dvsaStatus = err?.checkStatus ?? 'unavailable';
     errors.push({
       source: 'dvsa',
       message: err?.message ?? 'DVSA MOT history lookup failed',
@@ -262,6 +332,9 @@ async function lookupSingleVehicle(rawVrm: string): Promise<VehicleLookupRespons
   }
 
   const redFlags = evaluateRedFlags(dvla, dvsa);
+  if (dvsa && redFlags.some((f) => f.severity === 'critical' && (f.code === 'MILEAGE_DISCREPANCY' || f.code === 'EXPIRED_MOT'))) {
+    dvsaStatus = 'verified_adverse';
+  }
 
   return {
     vrm: formatUkVrm(normalised),
@@ -270,6 +343,10 @@ async function lookupSingleVehicle(rawVrm: string): Promise<VehicleLookupRespons
     dvsa,
     redFlags,
     errors,
+    checkStatuses: {
+      dvla: dvlaStatus,
+      dvsa: dvsaStatus,
+    },
     fetchedAt: new Date().toISOString(),
   };
 }
@@ -279,7 +356,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
   if (preflight) return preflight;
 
   if (req.method !== 'POST') {
-    return errorResponse('Method not allowed. Use POST.', 405);
+    return errorResponse('Method not allowed. Use POST.', 405, undefined, req);
   }
 
   let body: VehicleLookupRequest;
@@ -288,7 +365,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
   try {
     body = (await req.json()) as VehicleLookupRequest;
   } catch {
-    return errorResponse('Invalid JSON request body.', 400);
+    return errorResponse('Invalid JSON request body.', 400, undefined, req);
   }
 
   const internalService = isVerifiedInternalServiceKey(req);
@@ -297,15 +374,22 @@ Deno.serve(async (req: Request): Promise<Response> => {
     : await requireAuthenticatedUser(req);
   let publicIpHash: string | null = null;
 
-  // Batch mode: { vrms: string[] } — always requires authentication
+  // Batch mode: { vrms: string[] } — always requires authentication + fail-closed rate limit
   if ('vrms' in body && Array.isArray(body.vrms)) {
     if (!auth.ok) {
-      return errorResponse(auth.message, auth.status);
+      return errorResponse(auth.message, auth.status, undefined, req);
     }
 
-    const withinLimit = await checkUserRateLimit(auth.user.id, 'vehicle-lookup', 120);
+    const withinLimit = await checkUserRateLimit(auth.user.id, 'vehicle-lookup', 120, {
+      failClosed: true,
+    });
     if (!withinLimit) {
-      return errorResponse('Hourly DVLA/DVSA lookup rate limit exceeded. Please wait before retrying.', 429);
+      return errorResponse(
+        'Hourly DVLA/DVSA lookup rate limit exceeded. Please wait before retrying.',
+        429,
+        undefined,
+        req,
+      );
     }
     const cleaned = Array.from(new Set(body.vrms.map(normaliseVrm).filter(isValidUkVrm))).slice(
       0,
@@ -313,7 +397,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     );
 
     if (cleaned.length === 0) {
-      return errorResponse('Provide at least one valid UK VRM in vrms[].', 400);
+      return errorResponse('Provide at least one valid UK VRM in vrms[].', 400, undefined, req);
     }
 
     const settled = await Promise.allSettled(cleaned.map((v) => lookupSingleVehicle(v)));
@@ -333,34 +417,55 @@ Deno.serve(async (req: Request): Promise<Response> => {
               item.reason instanceof Error ? item.reason.message : 'Unexpected lookup error',
           },
         ],
+        checkStatuses: {
+          dvla: 'unavailable',
+          dvsa: 'unavailable',
+        },
         fetchedAt: new Date().toISOString(),
       };
+    });
+
+    await logApiUsage({
+      userId: auth.user.id,
+      functionName: 'vehicle-lookup',
+      provider: 'dvla_dvsa',
+      vrm: cleaned[0] ?? null,
+      statusCode: 200,
+      latencyMs: Date.now() - startedAt,
+      estCostPence: 0,
     });
 
     const response: VehicleLookupBatchResponse = {
       results,
       fetchedAt: new Date().toISOString(),
     };
-    return jsonResponse(response);
+    return jsonResponse(response, 200, req);
   }
 
   // Single mode: { vrm: string }
   // Allows unauthenticated free consumer preview (DVLA VES + DVSA MOT only, £0 upstream cost)
-  // guarded by a strict IP-hashed hourly rate limit.
+  // guarded by a strict fail-closed IP-hashed hourly rate limit.
   if ('vrm' in body && typeof body.vrm === 'string') {
     const clean = normaliseVrm(body.vrm);
     if (!isValidUkVrm(clean)) {
-      return errorResponse('Invalid UK vehicle registration mark.', 400);
+      return errorResponse('Invalid UK vehicle registration mark.', 400, undefined, req);
     }
 
     if (internalService) {
-      // Authorised internal call from trade-report or partner-api (already rate-limited upstream)
+      // Authorised internal call from trade-report or partner-api (rate-limited upstream)
     } else if (auth.ok) {
       const entitlement = await resolveUserEntitlement(auth.user);
       const userHourlyLimit = entitlement.planTier === 'trade_pro' ? 120 : 60;
-      const withinLimit = await checkUserRateLimit(auth.user.id, 'vehicle-lookup', userHourlyLimit);
+      const withinLimit = await checkUserRateLimit(auth.user.id, 'vehicle-lookup', userHourlyLimit, {
+        failClosed: true,
+      });
       if (!withinLimit) {
-        return errorResponse('Hourly DVLA/DVSA lookup rate limit exceeded. Please wait before retrying.', 429);
+        return errorResponse(
+          'Hourly DVLA/DVSA lookup rate limit exceeded. Please wait before retrying.',
+          429,
+          undefined,
+          req,
+        );
       }
     } else {
       publicIpHash = await hashClientIp(req);
@@ -368,11 +473,14 @@ Deno.serve(async (req: Request): Promise<Response> => {
         publicIpHash,
         'vehicle-lookup-public',
         15,
+        { failClosed: true },
       );
       if (!withinPublicLimit) {
         return errorResponse(
           'You have reached the hourly guest lookup limit (15 checks). Sign in for higher limits.',
           429,
+          undefined,
+          req,
         );
       }
     }
@@ -388,8 +496,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
       latencyMs: Date.now() - startedAt,
       estCostPence: 0,
     });
-    return jsonResponse(result);
+    return jsonResponse(result, 200, req);
   }
 
-  return errorResponse('Request body must contain either "vrm" or "vrms".', 400);
+  return errorResponse('Request body must contain either "vrm" or "vrms".', 400, undefined, req);
 });

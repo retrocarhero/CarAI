@@ -128,7 +128,7 @@ export interface StartUpgradeResult {
  */
 export async function startPlanUpgrade(
   plan: CheckoutPlanId,
-  options?: { returnPath?: string },
+  options?: { returnPath?: string; promoCode?: string },
 ): Promise<StartUpgradeResult> {
   if (!supabase) {
     throw new Error('Supabase client is not configured.');
@@ -138,7 +138,13 @@ export async function startPlanUpgrade(
 
   if (isNativeAndroid) {
     const productId =
-      plan === 'trade_pro' ? 'car_ai_trade_pro_monthly' : 'car_ai_buyer_pass_3pack';
+      plan === 'trade_pro'
+        ? 'car_ai_trade_pro_monthly'
+        : plan === 'single_check'
+          ? 'car_ai_buyer_pass_single'
+          : plan === 'bundle_2'
+            ? 'car_ai_buyer_pass_2pack'
+            : 'car_ai_buyer_pass_3pack';
     const purchaseType = plan === 'trade_pro' ? 'subscription' : 'inapp';
 
     const purchase = await PlayBilling.purchase({ productId, purchaseType });
@@ -170,6 +176,7 @@ export async function startPlanUpgrade(
   const sep = baseReturn.includes('?') ? '&' : '?';
   const affiliate = getStoredAffiliateAttribution();
 
+  const cleanPromo = options?.promoCode?.trim().toUpperCase();
   const { data, error } = await supabase.functions.invoke<{
     success?: boolean;
     url?: string;
@@ -180,6 +187,7 @@ export async function startPlanUpgrade(
       successUrl: `${baseReturn}${sep}checkout=success&plan=${plan}`,
       cancelUrl: `${baseReturn}${sep}checkout=cancelled`,
       ...(affiliate?.code ? { affiliateCode: affiliate.code } : {}),
+      ...(cleanPromo ? { promoCode: cleanPromo } : {}),
     },
   });
 

@@ -1,14 +1,18 @@
 import { errorResponse, handleCorsPreflight, jsonResponse } from '../_shared/cors.ts';
 import {
+  checkOperationalSpendCap,
   checkUserRateLimit,
   getSupabaseServerConfig,
   logApiUsage,
   requireAuthenticatedUser,
+  sanitizeClientError,
 } from '../_shared/auth.ts';
 import {
-  checkVehiclePaidAccess,
-  commitVehicleCreditUnlock,
+  commitVehiclePaidCredit,
+  releaseVehiclePaidCredit,
+  reserveVehiclePaidCredit,
 } from '../_shared/entitlements.ts';
+import { validateSalvageGuidePayload } from '../_shared/supplierStatus.ts';
 import { verifyInternalTradeReportCall } from '../_shared/trade.ts';
 import type {
   SalvageCheckRequest,
@@ -18,9 +22,10 @@ import type {
 
 const DEFAULT_ONE_AUTO_API_BASE_URL = 'https://api.oneautoapi.com';
 const SANDBOX_TEST_VRMS = new Set(['AB21ABC']);
-const CLEAN_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours max for negative salvage checks (#10)
+const CLEAN_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24h max for negative salvage checks (subject to supplier licence confirmation)
 const ONE_AUTO_TIMEOUT_MS = 15_000;
 const RATE_LIMIT_PER_HOUR = 60;
+const SALVAGE_EST_COST_PENCE = 20;
 
 interface SalvageCacheRow {
   vrm: string;
@@ -53,18 +58,6 @@ interface RawOneAutoSalvageRecord {
   secondary_damage?: string | null;
   secondaryDamage?: string | null;
   externalImageUrls?: unknown;
-}
-
-interface RawOneAutoSalvageResponse {
-  success?: boolean;
-  message?: string;
-  error?: string;
-  result?: {
-    error?: string;
-    salvage_auction_record_found?: boolean;
-    salvage_auction_records?: RawOneAutoSalvageRecord[] | null;
-    salvageAuctionRecords?: RawOneAutoSalvageRecord[] | null;
-  } | null;
 }
 
 function normalizeVrm(raw: string): string {
@@ -212,7 +205,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
   if (preflight) return preflight;
 
   if (req.method !== 'POST') {
-    return errorResponse('Method not allowed. Use POST.', 405);
+    return errorResponse('Method not allowed. Use POST.', 405, undefined, req);
   }
 
   const startedAt = Date.now();
@@ -223,68 +216,122 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const baseUrl = rawBaseUrl.replace(/\/carguide\/salvagecheck(\/v\d+)?$/i, '');
   const isSandboxMode = baseUrl.toLowerCase().includes('sandbox.oneautoapi.com');
 
-  let body: SalvageCheckRequest;
+  let body: SalvageCheckRequest & { requestId?: string };
   try {
-    body = (await req.json()) as SalvageCheckRequest;
+    body = (await req.json()) as SalvageCheckRequest & { requestId?: string };
   } catch {
-    return errorResponse('Invalid JSON request body.', 400);
+    return errorResponse('Invalid JSON request body.', 400, undefined, req);
   }
 
   const vrm = normalizeVrm(body.vrm ?? '');
   if (!/^[A-Z0-9]{2,8}$/.test(vrm)) {
-    return errorResponse('Provide a valid UK vehicle registration mark (vrm).', 400);
+    return errorResponse('Provide a valid UK vehicle registration mark (vrm).', 400, undefined, req);
   }
 
   const cleanVin =
     typeof body.vin === 'string' && /^[A-HJ-NPR-Z0-9]{17}$/i.test(body.vin.trim())
       ? body.vin.trim().toUpperCase()
       : undefined;
-  const cleanMake = typeof body.make === 'string' && body.make.trim() ? body.make.trim().toUpperCase() : undefined;
+  const cleanMake =
+    typeof body.make === 'string' && body.make.trim() ? body.make.trim().toUpperCase() : undefined;
   const cleanYear =
     typeof body.yearOfManufacture === 'number' && Number.isFinite(body.yearOfManufacture)
       ? Math.round(body.yearOfManufacture)
       : undefined;
 
-  // Sandbox safeguard: never attach fictional CAT S dummy lots to real UK plates
-  if (isSandboxMode && !SANDBOX_TEST_VRMS.has(vrm)) {
-    return jsonResponse({
-      success: true,
-      vrm,
-      cached: false,
-      salvageFound: false,
-      records: [],
-      checkedAt: new Date().toISOString(),
-      sandboxMode: true,
-    } satisfies SalvageCheckResponse);
+  // Authentication is ALWAYS required (even in sandbox mode)
+  let authedUserId: string | null = null;
+  let reservationId: number | null = null;
+  let sharedReservation = false;
+
+  const internalTrade = await verifyInternalTradeReportCall(req, vrm);
+  if (internalTrade.ok) {
+    authedUserId = internalTrade.userId;
+  } else {
+    const auth = await requireAuthenticatedUser(req);
+    if (!auth.ok) {
+      return jsonResponse({ success: false, error: auth.message }, auth.status, req);
+    }
+    authedUserId = auth.user.id;
+
+    // Fail-closed rate limit
+    const withinLimit = await checkUserRateLimit(authedUserId, 'vehicle-salvage', RATE_LIMIT_PER_HOUR, {
+      failClosed: true,
+    });
+    if (!withinLimit) {
+      return errorResponse(
+        'Hourly salvage lookup rate limit exceeded or rate limiter unavailable. Please retry later.',
+        429,
+        undefined,
+        req,
+      );
+    }
+
+    // Sandbox safeguard: never attach fictional sandbox lots to real UK plates,
+    // and explicitly mark as `not_performed` (NEVER verified_clear!)
+    if (isSandboxMode && !SANDBOX_TEST_VRMS.has(vrm)) {
+      return jsonResponse(
+        {
+          success: true,
+          vrm,
+          cached: false,
+          salvageFound: false,
+          records: [],
+          checkStatus: 'not_performed',
+          checkedAt: new Date().toISOString(),
+          sandboxMode: true,
+        } satisfies SalvageCheckResponse,
+        200,
+        req,
+      );
+    }
+
+    // Atomic fail-closed credit reservation BEFORE any paid supplier call
+    if (!isSandboxMode) {
+      const idempotencyKey =
+        req.headers.get('x-idempotency-key')?.trim() ||
+        body.requestId?.trim() ||
+        null;
+      const reservation = await reserveVehiclePaidCredit(auth.user, vrm, {
+        requestId: idempotencyKey,
+        operation: 'vehicle-salvage',
+      });
+      if (!reservation.allowed) {
+        return jsonResponse(
+          { success: false, error: reservation.reason, checkStatus: 'not_performed' },
+          reservation.statusCode,
+          req,
+        );
+      }
+      reservationId = reservation.reservationId;
+      sharedReservation = reservation.sharedReservation;
+    }
   }
 
-  // Unified authentication, rate limiting & paid credit verification (Production)
-  let authedUserId: string | null = null;
-  let requiresCreditCommit = false;
-
-  if (!isSandboxMode) {
-    const internalTrade = await verifyInternalTradeReportCall(req, vrm);
-    if (internalTrade.ok) {
-      authedUserId = internalTrade.userId;
-      requiresCreditCommit = false;
-    } else {
-      const auth = await requireAuthenticatedUser(req);
-      if (!auth.ok) {
-        return jsonResponse({ success: false, error: auth.message }, auth.status);
-      }
-      authedUserId = auth.user.id;
-
-      const withinLimit = await checkUserRateLimit(authedUserId, 'vehicle-salvage', RATE_LIMIT_PER_HOUR);
-      if (!withinLimit) {
-        return errorResponse('Hourly salvage lookup rate limit exceeded. Please try again later.', 429);
-      }
-
-      const access = await checkVehiclePaidAccess(auth.user, vrm);
-      if (!access.allowed) {
-        return jsonResponse({ success: false, error: access.reason }, 403);
-      }
-      requiresCreditCommit = access.requiresCreditCommit;
+  // Helper to safely refund reserved credit on failure (only if this call owns the reservation)
+  const safeReleaseReservation = async (reason: string): Promise<boolean> => {
+    if (reservationId !== null && !sharedReservation) {
+      return await releaseVehiclePaidCredit(reservationId, reason);
     }
+    return false;
+  };
+
+  // Sandbox safeguard for internal trade calls too
+  if (isSandboxMode && !SANDBOX_TEST_VRMS.has(vrm)) {
+    return jsonResponse(
+      {
+        success: true,
+        vrm,
+        cached: false,
+        salvageFound: false,
+        records: [],
+        checkStatus: 'not_performed',
+        checkedAt: new Date().toISOString(),
+        sandboxMode: true,
+      } satisfies SalvageCheckResponse,
+      200,
+      req,
+    );
   }
 
   // Check vehicle_salvage_cache with identity verification (prevents cherished plate transfer bleed)
@@ -297,35 +344,86 @@ Deno.serve(async (req: Request): Promise<Response> => {
         (Number.isFinite(checkedAtMs) && Date.now() - checkedAtMs < CLEAN_CACHE_TTL_MS);
 
       if (isFresh) {
-        if (requiresCreditCommit && authedUserId) {
-          await commitVehicleCreditUnlock(authedUserId, vrm, {
-            vin: cleanVin,
-            make: cleanMake,
-            year: cleanYear,
+        if (reservationId !== null) {
+          const commitRes = await commitVehiclePaidCredit(reservationId, {
+            vin: cleanVin ?? cachedRow.vin,
+            make: cleanMake ?? cachedRow.make,
+            year: cleanYear ?? cachedRow.year_of_manufacture,
           });
+          if (!commitRes.ok) {
+            await safeReleaseReservation('commit_failed');
+            return errorResponse(
+              'Unable to finalise report credit unlock. Please retry shortly.',
+              503,
+              undefined,
+              req,
+            );
+          }
         }
-        return jsonResponse({
-          success: true,
-          vrm,
-          cached: true,
-          salvageFound: cachedRow.salvage_found,
-          records: Array.isArray(cachedRow.records) ? cachedRow.records : [],
-          checkedAt: cachedRow.checked_at,
-        } satisfies SalvageCheckResponse);
+        const records = Array.isArray(cachedRow.records) ? cachedRow.records : [];
+        return jsonResponse(
+          {
+            success: true,
+            vrm,
+            cached: true,
+            salvageFound: cachedRow.salvage_found,
+            records,
+            checkStatus: cachedRow.salvage_found ? 'verified_adverse' : 'verified_clear',
+            provenanceMeta: {
+              provider: 'One Auto API — SalvageGuide',
+              endpoint: cleanVin ? 'salvagecheckfromvin/v2' : 'salvagecheck/v2',
+              retrievedAt: cachedRow.checked_at,
+              sourceRef: cleanVin ? `vin:${cleanVin}` : `vrm:${vrm}`,
+              cached: true,
+              schemaValid: true,
+            },
+            checkedAt: cachedRow.checked_at,
+          } satisfies SalvageCheckResponse,
+          200,
+          req,
+        );
       }
+    }
+
+    // Check daily operational spend circuit-breaker before firing live supplier call
+    const spendGuard = await checkOperationalSpendCap(SALVAGE_EST_COST_PENCE);
+    if (!spendGuard.allowed) {
+      const refunded = await safeReleaseReservation('operational_spend_cap');
+      return jsonResponse(
+        {
+          success: false,
+          vrm,
+          cached: false,
+          salvageFound: false,
+          records: [],
+          checkStatus: 'unavailable',
+          creditRefunded: refunded,
+          error:
+            spendGuard.reason ||
+            'Paid salvage lookups are temporarily paused. No credit was deducted.',
+        } satisfies SalvageCheckResponse,
+        503,
+        req,
+      );
     }
   }
 
   const oneAutoApiKey = Deno.env.get('ONE_AUTO_API_KEY')?.trim().replace(/^["']|["']$/g, '');
   if (!oneAutoApiKey) {
-    return errorResponse('Server misconfiguration: ONE_AUTO_API_KEY is not set.', 500);
+    await safeReleaseReservation('missing_one_auto_api_key');
+    return errorResponse(
+      'Server misconfiguration: live salvage supplier credentials are not configured.',
+      503,
+      undefined,
+      req,
+    );
   }
 
-  // Prefer VIN endpoint when a 17-char VIN is known on production (eliminates plate transfer errors!)
-  const endpoint =
+  const endpointPath =
     !isSandboxMode && cleanVin
-      ? `${baseUrl}/carguide/salvagecheckfromvin/v2?vehicle_identification_number=${encodeURIComponent(cleanVin)}`
-      : `${baseUrl}/carguide/salvagecheck/v2?vehicle_registration_mark=${encodeURIComponent(vrm)}`;
+      ? `carguide/salvagecheckfromvin/v2?vehicle_identification_number=${encodeURIComponent(cleanVin)}`
+      : `carguide/salvagecheck/v2?vehicle_registration_mark=${encodeURIComponent(vrm)}`;
+  const endpoint = `${baseUrl}/${endpointPath}`;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ONE_AUTO_TIMEOUT_MS);
@@ -340,14 +438,18 @@ Deno.serve(async (req: Request): Promise<Response> => {
       },
     });
 
-    const rawPayload = (await apiRes.json().catch(() => null)) as RawOneAutoSalvageResponse | null;
+    const rawPayload = await apiRes.json().catch(() => null);
 
     if (!apiRes.ok) {
-      const detail =
-        rawPayload?.result?.error ??
-        rawPayload?.message ??
-        rawPayload?.error ??
-        `One Auto API SalvageGuide returned HTTP ${apiRes.status}`;
+      const payloadObj =
+        rawPayload && typeof rawPayload === 'object' ? (rawPayload as Record<string, unknown>) : null;
+      const detail = sanitizeClientError(
+        (payloadObj?.result && typeof payloadObj.result === 'object'
+          ? String((payloadObj.result as Record<string, unknown>).error ?? '')
+          : '') ||
+          String(payloadObj?.message ?? payloadObj?.error ?? ''),
+        `One Auto API SalvageGuide returned HTTP ${apiRes.status}`,
+      );
 
       await logApiUsage({
         userId: authedUserId,
@@ -358,7 +460,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
         latencyMs: Date.now() - startedAt,
       });
 
-      // Failed provider call: DO NOT deduct Buyer Pass credit!
+      const refunded = await safeReleaseReservation(`supplier_http_${apiRes.status}`);
+
       return jsonResponse(
         {
           success: false,
@@ -366,29 +469,67 @@ Deno.serve(async (req: Request): Promise<Response> => {
           cached: false,
           salvageFound: false,
           records: [],
+          checkStatus: 'unavailable',
+          creditRefunded: refunded,
           error: detail,
-        },
+        } satisfies SalvageCheckResponse,
         apiRes.status === 429 ? 429 : 502,
+        req,
       );
     }
 
-    const rawRecords =
-      rawPayload?.result?.salvage_auction_records ??
-      rawPayload?.result?.salvageAuctionRecords ??
-      [];
-    const records = Array.isArray(rawRecords) ? mapSalvageRecords(rawRecords) : [];
-    const salvageFound =
-      records.length > 0 || Boolean(rawPayload?.result?.salvage_auction_record_found);
+    // Strict schema validation — malformed/incomplete HTTP 200 payload is NEVER marked clear!
+    const validation = validateSalvageGuidePayload(rawPayload);
+    if (!validation.valid) {
+      await logApiUsage({
+        userId: authedUserId,
+        functionName: 'vehicle-salvage',
+        provider: 'oneauto_salvageguide',
+        vrm,
+        statusCode: 502,
+        latencyMs: Date.now() - startedAt,
+      });
+
+      const refunded = await safeReleaseReservation(`invalid_supplier_schema:${validation.status}`);
+
+      return jsonResponse(
+        {
+          success: false,
+          vrm,
+          cached: false,
+          salvageFound: false,
+          records: [],
+          checkStatus: validation.status,
+          creditRefunded: refunded,
+          error:
+            validation.reason ||
+            'SalvageGuide returned an incomplete or invalid response; check could not be verified.',
+        } satisfies SalvageCheckResponse,
+        502,
+        req,
+      );
+    }
+
+    const records = mapSalvageRecords(validation.rawRecords as RawOneAutoSalvageRecord[]);
+    const salvageFound = validation.salvageFound;
     const checkedAt = new Date().toISOString();
 
     if (!isSandboxMode) {
-      // Commit Buyer Pass credit / Trade Pro usage ONLY after live One Auto API succeeds
-      if (requiresCreditCommit && authedUserId) {
-        await commitVehicleCreditUnlock(authedUserId, vrm, {
+      if (reservationId !== null) {
+        const commitRes = await commitVehiclePaidCredit(reservationId, {
           vin: cleanVin,
           make: cleanMake,
           year: cleanYear,
         });
+        if (!commitRes.ok) {
+          await safeReleaseReservation('commit_failed_post_supplier');
+          return errorResponse(
+            'Unable to finalise report credit unlock. Please retry shortly.',
+            503,
+            undefined,
+            req,
+          );
+        }
       }
 
       await upsertSalvageCache({
@@ -409,7 +550,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
         vrm,
         statusCode: 200,
         latencyMs: Date.now() - startedAt,
-        estCostPence: 50,
+        estCostPence: SALVAGE_EST_COST_PENCE,
       });
     }
 
@@ -419,13 +560,33 @@ Deno.serve(async (req: Request): Promise<Response> => {
       cached: false,
       salvageFound,
       records,
+      checkStatus: validation.status,
+      provenanceMeta: {
+        provider: 'One Auto API — SalvageGuide',
+        endpoint: !isSandboxMode && cleanVin ? 'salvagecheckfromvin/v2' : 'salvagecheck/v2',
+        retrievedAt: checkedAt,
+        sourceRef: cleanVin ? `vin:${cleanVin}` : `vrm:${vrm}`,
+        cached: false,
+        schemaValid: true,
+      },
       checkedAt,
       ...(isSandboxMode ? { sandboxMode: true } : {}),
     };
 
-    return jsonResponse(response);
+    return jsonResponse(response, 200, req);
   } catch (err) {
     const isAbort = err instanceof DOMException && err.name === 'AbortError';
+    const refunded = await safeReleaseReservation(isAbort ? 'supplier_timeout' : 'supplier_network_error');
+
+    await logApiUsage({
+      userId: authedUserId,
+      functionName: 'vehicle-salvage',
+      provider: 'oneauto_salvageguide',
+      vrm,
+      statusCode: isAbort ? 504 : 502,
+      latencyMs: Date.now() - startedAt,
+    });
+
     return jsonResponse(
       {
         success: false,
@@ -433,13 +594,14 @@ Deno.serve(async (req: Request): Promise<Response> => {
         cached: false,
         salvageFound: false,
         records: [],
+        checkStatus: isAbort ? 'supplier_timeout' : 'unavailable',
+        creditRefunded: refunded,
         error: isAbort
-          ? 'One Auto API SalvageGuide request timed out.'
-          : err instanceof Error
-            ? err.message
-            : 'Unexpected error contacting One Auto API.',
-      },
-      502,
+          ? 'One Auto API SalvageGuide request timed out. No report credit was deducted.'
+          : 'Unexpected error contacting SalvageGuide supplier. No report credit was deducted.',
+      } satisfies SalvageCheckResponse,
+      isAbort ? 504 : 502,
+      req,
     );
   } finally {
     clearTimeout(timer);

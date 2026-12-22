@@ -56,19 +56,23 @@ export const LegalPage: FC<{ kind: 'privacy' | 'terms'; affiliate?: AffiliateAtt
                 </p>
               </section>
               <section>
-                <h2 className="font-display text-lg font-bold text-[#071120]">4. Affiliate attribution</h2>
+                <h2 className="font-display text-lg font-bold text-[#071120]">4. Cookies, local storage &amp; affiliate attribution</h2>
                 <p className="mt-2">
-                  If you visit Car AI through a partner referral link (such as <code>/r/CODE</code>{' '}
-                  or <code>?ref=CODE</code>), we store the referral code in your browser for up to
-                  30 days so qualifying purchases can be accurately attributed.
+                  Car AI uses strictly necessary browser storage to maintain your signed-in session
+                  and account preferences. If you arrive through a partner referral link (such as{' '}
+                  <code>/r/CODE</code> or <code>?ref=CODE</code>), we store the referral code in
+                  your browser for up to 30 days so qualifying purchases can be attributed to that
+                  partner. Partner links may result in Car AI paying a commission to the referring
+                  creator or partner at no extra cost to you.
                 </p>
               </section>
               <section>
-                <h2 className="font-display text-lg font-bold text-[#071120]">5. Data retention &amp; account deletion</h2>
+                <h2 className="font-display text-lg font-bold text-[#071120]">5. Data retention, support &amp; account deletion</h2>
                 <p className="mt-2">
                   You can delete your account at any time from <strong>Account → Settings</strong>.
                   Retained report snapshots remain subject to applicable commercial supplier data
-                  retention and licensing requirements.
+                  retention and licensing requirements. For privacy enquiries or UK GDPR requests,
+                  contact <code>support@carintelligence.co.uk</code>.
                 </p>
               </section>
             </>
@@ -104,12 +108,32 @@ export const LegalPage: FC<{ kind: 'privacy' | 'terms'; affiliate?: AffiliateAtt
                 </p>
               </section>
               <section>
-                <h2 className="font-display text-lg font-bold text-[#071120]">4. Credits, subscriptions &amp; fair use</h2>
+                <h2 className="font-display text-lg font-bold text-[#071120]">4. Credits, digital content cancellation &amp; refunds</h2>
                 <p className="mt-2">
-                  Report credits are deducted once per unique registration mark after upstream
-                  paid lookups succeed; re-viewing an already-unlocked registration does not deduct
-                  an additional credit. Trade and bulk packages are agreed separately via{' '}
-                  <code>trade@carintelligence.co.uk</code>.
+                  Report credits are reserved when a paid check begins and committed once official
+                  supplier records return; if an upstream supplier check fails or times out, the
+                  reserved credit is automatically released back to your account so you are not
+                  charged for a failed report. Re-viewing an already-unlocked registration does not
+                  deduct another credit.
+                </p>
+                <p className="mt-2">
+                  <strong>Digital content notice (UK Consumer Contracts Regulations 2013):</strong>{' '}
+                  Vehicle intelligence reports are digital content supplied immediately on request.
+                  By requesting immediate report generation, you acknowledge that once generation
+                  begins your statutory 14-day cancellation right no longer applies to the consumed
+                  credit. Unused report credits within 14 days of purchase or billing disputes can
+                  be raised with <code>support@carintelligence.co.uk</code>. Trade packages are
+                  agreed separately via <code>trade@carintelligence.co.uk</code>.
+                </p>
+              </section>
+              <section>
+                <h2 className="font-display text-lg font-bold text-[#071120]">5. Customer support &amp; operator details</h2>
+                <p className="mt-2">
+                  For customer support, refunds, or data queries contact{' '}
+                  <code>support@carintelligence.co.uk</code>. For trade accounts contact{' '}
+                  <code>trade@carintelligence.co.uk</code>. Registered UK legal entity name,
+                  Companies House number, and registered office address are published here upon
+                  commercial launch sign-off.
                 </p>
               </section>
             </>
