@@ -2,8 +2,8 @@ import { useEffect, useState, type FC } from 'react';
 import { Info, Loader2 } from 'lucide-react';
 import type { DossierTab, ScanBatchItem } from '../../types/plateIntel';
 import { lookupVehicleMock, searchVehicleOsintMock } from '../../lib/mockApiClient';
-import { fetchVehicleProvenance } from '../../lib/vehicleProvenance';
-import { fetchVehicleSalvage } from '../../lib/vehicleSalvage';
+import { getSampleReportProvenance } from '../../lib/vehicleProvenance';
+import { getSampleReportSalvage } from '../../lib/vehicleSalvage';
 import { DossierScreen } from '../../components/DossierScreen';
 import { SiteLayout } from '../components/SiteLayout';
 import { VrmSearchBar } from '../components/VrmSearchBar';
@@ -15,6 +15,7 @@ export const SampleReportPage: FC<{ affiliate?: AffiliateAttribution | null }> =
 }) => {
   const { navigate } = useRouter();
   const [sampleItem, setSampleItem] = useState<ScanBatchItem | null>(null);
+  const [sampleError, setSampleError] = useState(false);
   const [activeTab, setActiveTab] = useState<DossierTab>('summary');
 
   usePageMeta({
@@ -43,8 +44,8 @@ export const SampleReportPage: FC<{ affiliate?: AffiliateAttribution | null }> =
             currentMileage,
           },
         }),
-        fetchVehicleProvenance('YN67KXF', currentMileage, { mode: 'mock' }),
-        fetchVehicleSalvage('YN67KXF', { mode: 'mock' }),
+        Promise.resolve(getSampleReportProvenance(currentMileage)),
+        Promise.resolve(getSampleReportSalvage()),
       ]);
 
       if (!active) return;
@@ -81,7 +82,10 @@ export const SampleReportPage: FC<{ affiliate?: AffiliateAttribution | null }> =
       };
       setSampleItem(item);
     };
-    void load();
+    void load().catch((error: unknown) => {
+      console.error('Unable to initialise illustrative sample report', error);
+      if (active) setSampleError(true);
+    });
     return () => {
       active = false;
     };
@@ -143,7 +147,12 @@ export const SampleReportPage: FC<{ affiliate?: AffiliateAttribution | null }> =
 
       <div className="bg-[#F4F7FC] py-6">
         <div className="mx-auto max-w-6xl px-0 sm:px-6 lg:px-8">
-        {!sampleItem ? (
+        {sampleError ? (
+          <div role="alert" className="flex min-h-[360px] flex-col items-center justify-center gap-3 px-4 text-center text-sm text-slate-600">
+            <p>We couldn't load the illustrative report. Please try again.</p>
+            <button type="button" onClick={() => window.location.reload()} className="rounded-xl bg-[#0057FF] px-4 py-2 font-bold text-white">Reload sample report</button>
+          </div>
+        ) : !sampleItem ? (
           <div className="flex min-h-[360px] items-center justify-center gap-2 text-sm text-slate-600">
             <Loader2 className="h-4 w-4 animate-spin text-blue-700" />
             <span>Loading sample report…</span>

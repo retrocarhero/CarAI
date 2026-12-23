@@ -276,6 +276,11 @@ function buildMockProvenance(vrm: string, currentMileage?: number): VehicleProve
   };
 }
 
+/** Static fixture for the explicitly labelled public sample only; never performs a lookup. */
+export function getSampleReportProvenance(currentMileage?: number): VehicleProvenanceResponse {
+  return { ...buildMockProvenance('YN67KXF', currentMileage), isDemoData: true };
+}
+
 /**
  * Invokes the `vehicle-provenance` Supabase Edge Function to run One Auto API's
  * Experian AutoCheck (Finance, Stolen, Write-Off, Plate/Keeper/Colour history)
