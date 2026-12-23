@@ -22,12 +22,12 @@ interface MultiCarBundleSectionProps {
 }
 
 const INCLUDED_IN_EVERY_REPORT = [
-  'Experian finance, stolen & MIAFTR write-off',
-  'SalvageGuide auction history & photos',
-  'Auto Trader retail, private & trade values',
-  'Full AI buying guide & £ repair ranges',
-  'Indexed past adverts & plate OCR matching',
-  'Downloadable multi-page PDF report',
+  'Experian finance, stolen, MIAFTR write-off & NMR mileage',
+  'SalvageGuide auctions, taxi history & DVSA+SMMT recalls',
+  'Manufacturer digital service history & Cazana past adverts',
+  'Brego current & 3-year future values, demand & UK comparables',
+  'Solifi spec, equipment, service intervals, SMR, VED & lifespan',
+  'Full AI buying guide, seller questions & downloadable PDF',
 ];
 
 export const MultiCarBundleSection: FC<MultiCarBundleSectionProps> = ({

@@ -29,6 +29,12 @@ import {
 import { fetchVehicleProvenance } from '../../lib/vehicleProvenance';
 import { fetchVehicleSalvage } from '../../lib/vehicleSalvage';
 import {
+  buildEnhancedAiContextSummary,
+  fetchRetailEnhancedReport,
+  pollRetailServiceHistory,
+} from '../../lib/retailEnhancedApi';
+import { EnhancedRetailReport } from '../../components/EnhancedRetailReport';
+import {
   fetchUserBillingProfile,
   startPlanUpgrade,
   type UserBillingProfile,
@@ -181,6 +187,8 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
   const [busyPlan, setBusyPlan] = useState<CheckoutPlanId | null>(null);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
   const [expandedMotIndex, setExpandedMotIndex] = useState<number | null>(0);
+  const [pollingServiceHistory, setPollingServiceHistory] = useState(false);
+  const [reportViewMode, setReportViewMode] = useState<'enhanced' | 'classic'>('enhanced');
   const savedSnapshotRef = useRef<string | null>(null);
   const autoUnlockedAfterCheckoutRef = useRef<string | null>(null);
 
@@ -414,6 +422,7 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
               osint: match.osintData ? 'success' : 'idle',
               salvage: match.salvageData ? 'success' : 'idle',
               provenance: match.provenanceData ? 'success' : 'idle',
+              enhanced: match.enhancedData ? 'success' : 'idle',
             },
             vehicleData: match.vehicleData,
             osintData: match.osintData,
@@ -421,6 +430,8 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
             salvageError: null,
             provenanceData: match.provenanceData ?? null,
             provenanceError: null,
+            enhancedData: match.enhancedData ?? null,
+            enhancedError: null,
             errors: [],
             startedAt: match.scannedAt,
             completedAt: match.scannedAt,
@@ -445,9 +456,10 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
     const isPaidNow = Boolean(
       (item.provenanceData?.provenance && !item.provenanceData.sandboxMode) ||
         (item.salvageData && !item.salvageData.sandboxMode) ||
+        (item.enhancedData && !item.enhancedData.sandboxMode && !item.enhancedData.isDemoData) ||
         item.osintData?.premium_full_guide,
     );
-    const sig = `${item.id}:${isPaidNow ? 'paid' : 'free'}`;
+    const sig = `${item.id}:${isPaidNow ? 'paid' : 'free'}:${item.enhancedData ? 'enh' : 'base'}`;
     if (savedSnapshotRef.current === sig) return;
     savedSnapshotRef.current = sig;
     void saveCloudReportSnapshot(user.id, item);
@@ -475,6 +487,9 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
     )?.odometerValue;
     const make = item.vehicleData?.dvla?.make ?? item.vehicleData?.dvsa?.make;
     const year = item.vehicleData?.dvla?.yearOfManufacture;
+    const fuelType = item.vehicleData?.dvla?.fuelType ?? item.vehicleData?.dvsa?.fuelType;
+    const firstReg =
+      item.vehicleData?.dvsa?.firstUsedDate ?? item.vehicleData?.dvla?.monthOfFirstRegistration;
     const ctx = buildOsintContext(item.vehicleData);
     const attemptRequestId = `web:${vrm}:${Date.now()}`;
 
@@ -482,23 +497,58 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
       prev
         ? {
             ...prev,
-            stages: { ...prev.stages, provenance: 'running', salvage: 'running' },
+            stages: { ...prev.stages, provenance: 'running', salvage: 'running', enhanced: 'running' },
             provenanceError: null,
             salvageError: null,
+            enhancedError: null,
           }
         : prev,
     );
 
-    const [provRes, salvRes, osintRes] = await Promise.allSettled([
-      fetchVehicleProvenance(vrm, mileage, { mode: apiMode, make, yearOfManufacture: year }),
+    // Run Experian AutoCheck (skipValuation: true so Brego combined valuation is fetched ONCE
+    // inside vehicle-retail-enhanced!), SalvageGuide, and all B2C enhanced One Auto streams.
+    const [provRes, salvRes, enhRes] = await Promise.allSettled([
+      fetchVehicleProvenance(vrm, mileage, {
+        mode: apiMode,
+        make,
+        yearOfManufacture: year,
+        skipValuation: true,
+      }),
       fetchVehicleSalvage(vrm, {
         mode: apiMode,
         make,
         yearOfManufacture: year,
         requestId: attemptRequestId,
       }),
+      fetchRetailEnhancedReport(vrm, {
+        mode: apiMode,
+        make,
+        yearOfManufacture: year,
+        fuelType,
+        firstRegistrationDate: firstReg,
+        currentMileage: mileage,
+        requestId: attemptRequestId,
+      }),
+    ]);
+
+    const provenanceData = provRes.status === 'fulfilled' ? provRes.value : item.provenanceData;
+    const salvageData = salvRes.status === 'fulfilled' ? salvRes.value : item.salvageData;
+    const enhancedData = enhRes.status === 'fulfilled' ? enhRes.value : item.enhancedData ?? null;
+
+    // Feed ALL verified supplier intelligence into Gemini AI analysis (never inventing missing data!)
+    const enhancedSummary = buildEnhancedAiContextSummary({
+      provenance: provenanceData,
+      salvage: salvageData,
+      enhanced: enhancedData,
+    });
+
+    const [osintRes] = await Promise.allSettled([
       searchVehicleOsint(
-        { vrm, vehicleContext: ctx, includeFullGuide: true },
+        {
+          vrm,
+          vehicleContext: { ...ctx, enhancedSummary },
+          includeFullGuide: true,
+        },
         { mode: apiMode },
       ),
     ]);
@@ -511,33 +561,73 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
           ...prev.stages,
           provenance: provRes.status === 'fulfilled' ? 'success' : 'error',
           salvage: salvRes.status === 'fulfilled' ? 'success' : 'error',
+          enhanced: enhRes.status === 'fulfilled' ? 'success' : 'error',
           osint: osintRes.status === 'fulfilled' ? 'success' : prev.stages.osint,
         },
-        provenanceData: provRes.status === 'fulfilled' ? provRes.value : prev.provenanceData,
+        provenanceData,
         provenanceError:
           provRes.status === 'rejected'
             ? provRes.reason instanceof Error
               ? provRes.reason.message
               : 'Provenance lookup failed.'
             : null,
-        salvageData: salvRes.status === 'fulfilled' ? salvRes.value : prev.salvageData,
+        salvageData,
         salvageError:
           salvRes.status === 'rejected'
             ? salvRes.reason instanceof Error
               ? salvRes.reason.message
               : 'Salvage lookup failed.'
             : null,
+        enhancedData,
+        enhancedError:
+          enhRes.status === 'rejected'
+            ? enhRes.reason instanceof Error
+              ? enhRes.reason.message
+              : 'Enhanced retail data lookup failed.'
+            : null,
         osintData: osintRes.status === 'fulfilled' ? osintRes.value : prev.osintData,
         completedAt: new Date().toISOString(),
       };
     });
 
-    if (provRes.status === 'fulfilled' || salvRes.status === 'fulfilled') {
+    if (provRes.status === 'fulfilled' || salvRes.status === 'fulfilled' || enhRes.status === 'fulfilled') {
       void trackPartnerFunnelEvent('report_delivered');
     }
 
     void refreshBilling();
   }, [item, user?.id, planCaps, billing.unlockedVrms, apiMode, refreshBilling]);
+
+  const handlePollServiceHistory = useCallback(async () => {
+    if (!normalisedVrm) return;
+    setPollingServiceHistory(true);
+    try {
+      const updated = await pollRetailServiceHistory(normalisedVrm);
+      if (updated) {
+        setItem((prev) =>
+          prev?.enhancedData
+            ? {
+                ...prev,
+                enhancedData: {
+                  ...prev.enhancedData,
+                  serviceHistory: updated,
+                  streamStatuses: {
+                    ...prev.enhancedData.streamStatuses,
+                    oe_service_history:
+                      updated.status === 'completed'
+                        ? 'verified_clear'
+                        : updated.status === 'pending'
+                          ? 'pending'
+                          : 'unavailable',
+                  },
+                },
+              }
+            : prev,
+        );
+      }
+    } finally {
+      setPollingServiceHistory(false);
+    }
+  }, [normalisedVrm]);
 
   // Automatically start paid report generation once server-verified Stripe entitlement arrives
   // (NEVER grants access from ?checkout=success URL parameter alone)
@@ -838,10 +928,46 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
 
       {/* Signed-in full interactive dossier experience */}
       {user ? (
+        item && item.enhancedData && reportViewMode === 'enhanced' ? (
+          <div className="bg-[#F4F7FC] py-6">
+            <div className="mx-auto max-w-6xl space-y-4 px-4 sm:px-6 lg:px-8">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-500">
+                  Enhanced 8-section B2C retail report view
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setReportViewMode('classic')}
+                  className="cursor-pointer font-bold text-[#0057FF] hover:underline"
+                >
+                  Switch to classic dossier tabs →
+                </button>
+              </div>
+              <EnhancedRetailReport
+                item={item}
+                apiMode={apiMode}
+                isWatchlisted={Boolean(watchlist.some((w) => w.normalisedVrm === normalisedVrm))}
+                onToggleWatchlist={handleToggleWatchlist}
+                onPollServiceHistory={() => void handlePollServiceHistory()}
+                pollingServiceHistory={pollingServiceHistory}
+                onRetryFailedStreams={() => void handleRunPaidChecks()}
+              />
+            </div>
+          </div>
+        ) : (
         <>
           <div className="sticky top-16 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-md">
             <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 overflow-x-auto px-4 py-2.5 no-scrollbar sm:px-6 lg:px-8">
               <div className="flex items-center gap-1.5">
+                {item?.enhancedData && (
+                  <button
+                    type="button"
+                    onClick={() => setReportViewMode('enhanced')}
+                    className="shrink-0 cursor-pointer rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-700"
+                  >
+                    ← Enhanced Report
+                  </button>
+                )}
                 {(
                   [
                     { id: 'summary', label: 'Overview & Provenance' },
@@ -906,6 +1032,7 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
           </div>
           </div>
         </>
+        )
       ) : (
         /* Signed-out guest initial check view — zero forced registration barrier */
         <div className="bg-[#F4F7FC] py-8">
@@ -1195,12 +1322,12 @@ export const CheckVehiclePage: FC<CheckVehiclePageProps> = ({ rawVrm, affiliate 
 
                 <div className="mt-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                   {[
-                    { title: 'Outstanding finance', source: 'Experian AutoCheck' },
-                    { title: 'Police stolen & high-risk', source: 'Experian AutoCheck' },
-                    { title: 'MIAFTR write-off history', source: 'Experian AutoCheck' },
-                    { title: 'UK salvage auction history & photos', source: 'SalvageGuide' },
-                    { title: 'Retail, private & trade valuation', source: 'Auto Trader' },
-                    { title: 'Full AI buying guide & £ repair costs', source: 'AI guidance' },
+                    { title: 'Outstanding finance, stolen & MIAFTR write-off', source: 'Experian AutoCheck' },
+                    { title: 'Salvage auctions, taxi history & safety recalls', source: 'SalvageGuide · CarGuide · DVSA+SMMT' },
+                    { title: 'Manufacturer digital service & NMR mileage', source: 'OEM Portals · Experian NMR' },
+                    { title: 'Historical UK adverts & price timeline', source: 'Cazana / Percayso + Web Intel' },
+                    { title: 'Current & 3-year values, demand & comparables', source: 'Brego · MarketCheck UK' },
+                    { title: 'Spec, SMR maintenance, tax, fuel & AI guide', source: 'Solifi · AutoPredict · AI' },
                   ].map((locked) => (
                     <div
                       key={locked.title}

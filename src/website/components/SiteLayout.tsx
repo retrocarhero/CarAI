@@ -275,9 +275,9 @@ export const SiteLayout: FC<SiteLayoutProps> = ({
                 </li>
               </ul>
               <p className="mt-4 text-xs leading-relaxed text-slate-400">
-                Powered by DVLA, DVSA, and commercial providers via One Auto API (Experian
-                AutoCheck, SalvageGuide, Auto Trader). AI tips are advisory and never alter
-                verified supplier records.
+                Powered by DVLA, DVSA, and commercial providers via One Auto API (Experian,
+                SalvageGuide, Brego, Cazana, MarketCheck, Solifi, CarGuide, AutoPredict, and OEM
+                service portals). AI advice is advisory and never alters verified supplier records.
               </p>
             </div>
           </div>

@@ -281,6 +281,9 @@ export interface PremiumFullBuyingGuide {
   known_model_faults: KnownModelFault[];
   physical_inspection_checklist: PhysicalInspectionChecklist;
   negotiation_leverage: string[];
+  seller_questions?: string[];
+  recommended_actions?: string[];
+  asking_price_assessment?: string;
 }
 
 export interface VehicleOsintRequest {
@@ -296,6 +299,7 @@ export interface VehicleOsintRequest {
     currentMileage?: number;
     latestMotDate?: string;
     motHistorySummary?: string;
+    enhancedSummary?: string;
   };
 }
 
@@ -484,6 +488,252 @@ export interface VehicleProvenanceResponse {
   error?: string;
 }
 
+export type RetailStreamStatus =
+  | SupplierCheckStatus
+  | 'pending'
+  | 'unsupported_ev';
+
+export interface IndependentMileageObservation {
+  date: string;
+  mileage: number;
+  source: string;
+  subSource: string | null;
+}
+
+export interface TaxiHistoryData {
+  isPossibleTaxi: boolean;
+  reason: string | null;
+  records: Array<{
+    recordId: string | number;
+    authority: string | null;
+    licenceStartDate: string | null;
+    licenceExpiryDate: string | null;
+    wheelchairAdapted: boolean;
+    holderName: string | null;
+  }>;
+}
+
+export interface CombinedRecallData {
+  recallStatus: string | null;
+  source: string | null;
+  checkedAt: string | null;
+  manufacturerRecallUrl: string | null;
+  recallCount: number;
+  recalls: Array<{ description: string }>;
+}
+
+export interface ManufacturerServiceEvent {
+  date: string;
+  mileage: number | null;
+  mileageUnit: string;
+  provider: string | null;
+  serviceType: string | null;
+  actions: string[];
+}
+
+export interface ManufacturerServiceHistoryData {
+  jobId?: string | null;
+  status: 'completed' | 'pending' | 'unavailable' | 'failed';
+  vin: string | null;
+  events: ManufacturerServiceEvent[];
+  note?: string | null;
+}
+
+export interface HistoricalAdvertItem {
+  firstSeenDate: string | null;
+  lastSeenDate: string | null;
+  priceGbp: number | null;
+  mileage: number | null;
+  sellerName: string | null;
+  dealerType: string | null;
+  advertText: string | null;
+  imageUrls: string[];
+  vrm: string | null;
+}
+
+export interface BregoValuationPoint {
+  version: string;
+  mileage: number | null;
+  retailLow: number | null;
+  retailAverage: number | null;
+  retailHigh: number | null;
+  tradeLow: number | null;
+  tradeAverage: number | null;
+  tradeHigh: number | null;
+}
+
+export interface BregoCombinedValuationData {
+  derivativeId: string | null;
+  vehicleDesc: string | null;
+  vehicleType: string | null;
+  vin: string | null;
+  currentMileage: number;
+  milesPerAnnum: number;
+  current: BregoValuationPoint | null;
+  forecastPoints: BregoValuationPoint[];
+}
+
+export interface BregoDesirabilityRegion {
+  region: string;
+  desirabilityRating: number | null;
+  desirabilityRatingLastMonth: number | null;
+  averageAdvertDays: number | null;
+  advertQty: number | null;
+  weeklyAdvertQtyChange: number | null;
+  averageAdvertPriceChange: number | null;
+  minAdvertPrice: number | null;
+  maxAdvertPrice: number | null;
+  minAdvertMileage: number | null;
+  maxAdvertMileage: number | null;
+}
+
+export interface ComparableAdvertItem {
+  advertId: string;
+  vrm: string | null;
+  heading: string;
+  priceGbp: number | null;
+  priceChangePct: number | null;
+  mileage: number | null;
+  distanceMiles: number | null;
+  daysOnMarket: number | null;
+  colour: string | null;
+  sellerType: string | null;
+  sellerName: string | null;
+  city: string | null;
+  url: string | null;
+  imageUrl: string | null;
+  year: number | null;
+  transmission: string | null;
+  fuelType: string | null;
+}
+
+export interface SolifiTechnicalSpecData {
+  idsCode: string;
+  vehicleDesc: string | null;
+  trimLevel: string | null;
+  bodyType: string | null;
+  fuelType: string | null;
+  transmission: string | null;
+  drivetrain: string | null;
+  doors: number | null;
+  seats: number | null;
+  gears: number | null;
+  insuranceGroup1To50: string | null;
+  topSpeedMph: number | null;
+  zeroTo60Mph: number | null;
+  powerBhp: number | null;
+  powerPs: number | null;
+  torqueNm: number | null;
+  engineCapacityCc: number | null;
+  cylinders: number | null;
+  fuelDelivery: string | null;
+  emissionClass: string | null;
+  co2Gkm: number | null;
+  wltpCombinedMpg: number | null;
+  nedcCombinedMpg: number | null;
+  fuelCapacityLitres: number | null;
+  lengthMm: number | null;
+  widthMm: number | null;
+  heightMm: number | null;
+  wheelbaseMm: number | null;
+  kerbWeightKg: number | null;
+  grossWeightKg: number | null;
+  bootspaceLitres: number | null;
+  maxBrakedTowingKg: number | null;
+  evBatteryKwh: number | null;
+  evUsableBatteryKwh: number | null;
+  evRangeMiles: number | null;
+}
+
+export interface SolifiStandardEquipmentItem {
+  category: string;
+  description: string;
+  genericDescription: string | null;
+  status: string | null;
+}
+
+export interface SolifiServiceScheduleData {
+  oilCapacityLitres: number | null;
+  coolantCapacityLitres: number | null;
+  gearboxCapacityLitres: number | null;
+  isVariableServicing: boolean;
+  intervals: Array<{
+    name: string;
+    intervalMiles: number | null;
+    intervalMonths: number | null;
+  }>;
+  scheduleSteps: Array<{
+    miles: number | null;
+    months: number | null;
+    partsCostExVatGbp: number | null;
+    labourHours: number | null;
+    labourCostExVatGbp: number | null;
+  }>;
+}
+
+export interface SolifiSmrBudgetData {
+  termMonths: number;
+  milesPerAnnum: number;
+  servicingGbp: number | null;
+  repairsGbp: number | null;
+  tyresGbp: number | null;
+  motGbp: number | null;
+  inspectionGbp: number | null;
+  totalBudgetGbp: number | null;
+  pencePerMile: number | null;
+  isInterpolated: boolean;
+  isExtrapolated: boolean;
+}
+
+export interface SolifiFuelCostData {
+  milesPerAnnum: number;
+  pencePerMile: number | null;
+  annualFuelCostGbp: number | null;
+}
+
+export interface AutoPredictLifespanData {
+  yearsLeftPrediction: number | null;
+  predictionText: string | null;
+  oneYearSurvivalPct: number | null;
+}
+
+export interface AnnualRoadTaxData {
+  firstYearRflGbp: number | null;
+  annualRflGbp: number | null;
+  annualRflPremiumGbp: number | null;
+  isPremiumSupplementApplicable: boolean;
+  co2Gkm: number | null;
+}
+
+/** Stage F: B2C Retail Enhanced One Auto Intelligence Bundle */
+export interface RetailEnhancedResponse {
+  success: boolean;
+  vrm: string;
+  cached: boolean;
+  sandboxMode?: boolean;
+  isDemoData?: boolean;
+  isElectricVehicle: boolean;
+  solifiIdsCode: string | null;
+  independentMileage: IndependentMileageObservation[];
+  taxiHistory: TaxiHistoryData | null;
+  recalls: CombinedRecallData | null;
+  serviceHistory: ManufacturerServiceHistoryData | null;
+  historicalAdverts: HistoricalAdvertItem[];
+  bregoValuations: BregoCombinedValuationData | null;
+  desirability: BregoDesirabilityRegion[];
+  comparables: ComparableAdvertItem[];
+  technicalSpec: SolifiTechnicalSpecData | null;
+  standardEquipment: SolifiStandardEquipmentItem[];
+  serviceSchedule: SolifiServiceScheduleData | null;
+  smrBudget: SolifiSmrBudgetData | null;
+  fuelCost: SolifiFuelCostData | null;
+  predictedLifespan: AutoPredictLifespanData | null;
+  annualRoadTax: AnnualRoadTaxData | null;
+  streamStatuses: Record<string, RetailStreamStatus>;
+  errors: string[];
+  checkedAt: string;
+}
+
 /** Active Batch Queue & Local History */
 export interface ScanBatchItem {
   id: string;
@@ -494,6 +744,7 @@ export interface ScanBatchItem {
     osint: PipelineStageStatus;
     salvage: PipelineStageStatus;
     provenance: PipelineStageStatus;
+    enhanced?: PipelineStageStatus;
   };
   vehicleData: VehicleLookupResponse | null;
   osintData: VehicleOsintResponse | null;
@@ -502,6 +753,8 @@ export interface ScanBatchItem {
   salvageError: string | null;
   provenanceData: VehicleProvenanceResponse | null;
   provenanceError: string | null;
+  enhancedData?: RetailEnhancedResponse | null;
+  enhancedError?: string | null;
   errors: SourceError[];
   startedAt: string;
   completedAt?: string;
@@ -522,6 +775,7 @@ export interface ScanHistoryEntry {
   osintData: VehicleOsintResponse | null;
   salvageData?: SalvageCheckResponse | null;
   provenanceData?: VehicleProvenanceResponse | null;
+  enhancedData?: RetailEnhancedResponse | null;
   redFlagCount: number;
   criticalFlagCount: number;
   source: PlateCandidate['source'];

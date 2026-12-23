@@ -270,6 +270,9 @@ export interface PremiumFullBuyingGuide {
   known_model_faults: KnownModelFault[];
   physical_inspection_checklist: PhysicalInspectionChecklist;
   negotiation_leverage: string[];
+  seller_questions?: string[];
+  recommended_actions?: string[];
+  asking_price_assessment?: string;
 }
 
 export interface VehicleOsintRequest {
@@ -285,6 +288,7 @@ export interface VehicleOsintRequest {
     currentMileage?: number;
     latestMotDate?: string;
     motHistorySummary?: string;
+    enhancedSummary?: string;
   };
 }
 
@@ -461,8 +465,10 @@ export interface VehicleProvenanceRequest {
   make?: string;
   yearOfManufacture?: number;
   forceLive?: boolean;
-  /** Optional valuation provider preference; B2B trade searches use `'brego'` directly to match cost config. */
+  /** Optional valuation provider preference; B2C retail & B2B trade both default to Brego unless Auto Trader is explicitly licensed. */
   valuationProvider?: 'autotrader' | 'brego';
+  /** When true, skips calling valuation in vehicle-provenance because vehicle-retail-enhanced fetches Brego combined current & future valuations once. */
+  skipValuation?: boolean;
 }
 
 export interface VehicleProvenanceResponse {

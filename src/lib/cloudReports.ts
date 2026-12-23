@@ -19,6 +19,7 @@ interface UserReportRow {
     osintData?: ScanHistoryEntry['osintData'];
     salvageData?: ScanHistoryEntry['salvageData'];
     provenanceData?: ScanHistoryEntry['provenanceData'];
+    enhancedData?: ScanHistoryEntry['enhancedData'];
   };
   created_at: string;
 }
@@ -56,6 +57,7 @@ export async function fetchCloudReports(userId: string): Promise<ScanHistoryEntr
       osintData: row.report_snapshot?.osintData ?? null,
       salvageData: row.report_snapshot?.salvageData ?? null,
       provenanceData: row.report_snapshot?.provenanceData ?? null,
+      enhancedData: row.report_snapshot?.enhancedData ?? null,
       redFlagCount: row.red_flag_count,
       criticalFlagCount: row.critical_flag_count,
       source: row.source ?? 'manual',
@@ -77,7 +79,9 @@ export function isDemoOrSandboxItem(item: ScanBatchItem): boolean {
       item.provenanceData?.isDemoData ||
       item.provenanceData?.sandboxMode ||
       item.salvageData?.isDemoData ||
-      item.salvageData?.sandboxMode,
+      item.salvageData?.sandboxMode ||
+      item.enhancedData?.isDemoData ||
+      item.enhancedData?.sandboxMode,
   );
 }
 
@@ -98,6 +102,7 @@ export async function saveCloudReportSnapshot(
   const isPaid = Boolean(
     (item.provenanceData?.provenance && !item.provenanceData.sandboxMode) ||
       (item.salvageData && !item.salvageData.sandboxMode) ||
+      (item.enhancedData && !item.enhancedData.sandboxMode && !item.enhancedData.isDemoData) ||
       item.osintData?.premium_full_guide,
   );
 
@@ -121,6 +126,7 @@ export async function saveCloudReportSnapshot(
           osintData: item.osintData,
           salvageData: item.salvageData,
           provenanceData: item.provenanceData,
+          enhancedData: item.enhancedData ?? null,
         },
       })
       .select('id')
