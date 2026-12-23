@@ -27,39 +27,39 @@ type PreviewTab = 'provenance' | 'mot' | 'valuation' | 'ai';
 const REPORT_CHECKS = [
   {
     icon: Banknote,
-    title: 'Outstanding finance',
-    desc: 'Check for active HP, PCP or lease agreements before you risk losing the car.',
-    source: 'Experian AutoCheck',
+    title: 'Finance, stolen, taxi & recalls',
+    desc: 'Check active HP/PCP finance, police theft, MIAFTR write-offs, taxi use, and DVSA+SMMT recalls.',
+    source: 'Experian · CarGuide · DVSA/SMMT',
   },
   {
     icon: Gavel,
-    title: 'Salvage & write-offs',
-    desc: 'Spot Cat S/N insurance total losses and UK salvage auction records with photos.',
-    source: 'MIAFTR & SalvageGuide',
+    title: 'Salvage & historical adverts',
+    desc: 'Uncover UK salvage lots, Cazana past listings, price history, and plate-matched web photos.',
+    source: 'SalvageGuide · Cazana · Web AI',
   },
   {
     icon: Gauge,
-    title: 'Mileage checks',
-    desc: 'Plot every recorded MOT odometer reading to catch rollbacks and gaps fast.',
-    source: 'DVSA MOT data',
-  },
-  {
-    icon: FileCheck2,
-    title: 'MOT trends & alerts',
-    desc: 'Highlight recurring advisories, fails, and corrosion warnings across the years.',
-    source: 'DVSA & automated rules',
-  },
-  {
-    icon: Camera,
-    title: 'Past adverts & photos',
-    desc: 'Search indexed UK listings and check plate matches with optional AI vision.',
-    source: 'Public web + AI',
+    title: 'Mileage & OEM service history',
+    desc: 'Cross-check DVSA MOTs, Experian independent mileage logs, and manufacturer digital service records.',
+    source: 'DVSA · Experian NMR · OEM Portals',
   },
   {
     icon: TrendingUp,
-    title: 'Valuations & AI guide',
-    desc: 'See retail, private & trade values plus model-specific checks and repair ranges.',
-    source: 'Auto Trader + AI',
+    title: 'Valuations, depreciation & comps',
+    desc: 'Brego current and 3-year future values, market desirability, and live UK comparable adverts.',
+    source: 'Brego · MarketCheck UK',
+  },
+  {
+    icon: FileCheck2,
+    title: 'Spec, SMR & ownership costs',
+    desc: '70+ technical fields, standard equipment, service intervals, 3-year SMR budget, fuel, VED & lifespan.',
+    source: 'Solifi · AutoPredict · UK VED',
+  },
+  {
+    icon: Camera,
+    title: 'Car AI buying advice & checklist',
+    desc: 'Vehicle-specific inspection checklist, known faults with £ repair ranges, and seller questions.',
+    source: 'Car AI Intelligence',
   },
 ];
 
@@ -70,7 +70,7 @@ const FAQS = [
   },
   {
     q: 'How do I tell official records apart from AI advice?',
-    a: 'Every section in a Car AI report carries a clear label. Official and commercial records come straight from DVLA, DVSA, and providers accessed via One Auto API (Experian AutoCheck, SalvageGuide, and Auto Trader). AI guidance sits separately to help you interpret MOT patterns, check known model faults, and prep viewing questions — it never edits factual records.',
+    a: 'Every section in a Car AI report carries a clear label. Official and commercial records come straight from DVLA, DVSA, and providers accessed via One Auto API (Experian AutoCheck & NMR, SalvageGuide, CarGuide, OEM service portals, Cazana/Percayso, Brego, MarketCheck, Solifi, and AutoPredict). AI guidance sits separately to help you interpret patterns, check known model faults, and prep seller questions — it never edits factual records.',
   },
   {
     q: 'What if a data provider is down or returns nothing?',
@@ -140,7 +140,7 @@ export const HomePage: FC<{ affiliate?: AffiliateAttribution | null }> = ({ affi
   usePageMeta({
     title: 'Car AI — Check Any UK Car’s Real Story Before You Buy',
     description:
-      'Instant free UK registration check with official DVLA & DVSA records, plus Experian finance & write-off checks, salvage auction history, Auto Trader valuations, and AI buying advice.',
+      'Instant free UK registration check with official DVLA & DVSA records, plus Experian finance & write-off checks, salvage & historical adverts, OEM service history, recalls, Brego valuations & depreciation, Solifi ownership forecasts, and AI buying advice.',
     canonicalPath: '/',
     structuredData,
   });

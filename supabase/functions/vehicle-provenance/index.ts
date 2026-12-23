@@ -581,15 +581,37 @@ Deno.serve(async (req: Request): Promise<Response> => {
     );
   }
 
-  const preferBrego = body.valuationProvider === 'brego';
+  // B2C retail policy: use Brego combined valuations by default and NEVER call Auto Trader
+  // unless AUTO_TRADER_LICENSED=true is explicitly confirmed. If skipValuation is true
+  // (because vehicle-retail-enhanced fetches Brego combined current & future valuations once),
+  // skip calling valuation here to prevent duplicate charges.
+  const autoTraderLicensed =
+    Deno.env.get('AUTO_TRADER_LICENSED')?.trim().toLowerCase() === 'true';
+  const useAutoTrader =
+    body.valuationProvider === 'autotrader' && autoTraderLicensed;
+  const skipValuation = Boolean(body.skipValuation) && !internalTrade.ok;
+
   const autoCheckUrl = `${baseUrl}/experian/autocheck/v3?vehicle_registration_mark=${encodeURIComponent(vrm)}`;
-  const bregoUrl = `${baseUrl}/brego/valuationfromvrm/v2?vehicle_registration_mark=${encodeURIComponent(vrm)}&current_mileage=${mileageUsed}`;
+  const forecastDate = (() => {
+    const d = new Date();
+    d.setUTCMonth(d.getUTCMonth() + 36);
+    return d.toISOString().slice(0, 10);
+  })();
+  const bregoCombinedUrl = `${baseUrl}/brego/currentandfuturevaluationsfromvrm/v2?vehicle_registration_mark=${encodeURIComponent(vrm)}&current_mileage=${mileageUsed}&miles_per_annum=10000&forecast_date=${forecastDate}`;
+  const bregoCurrentUrl = `${baseUrl}/brego/valuationfromvrm/v2?vehicle_registration_mark=${encodeURIComponent(vrm)}&current_mileage=${mileageUsed}`;
   const autoTraderUrl = `${baseUrl}/autotrader/valuationfromvrm/v2?vehicle_registration_mark=${encodeURIComponent(vrm)}&current_mileage=${mileageUsed}`;
-  const primaryValuationUrl = preferBrego ? bregoUrl : autoTraderUrl;
+  // Preserve B2B trade brego endpoint untouched; B2C retail uses Brego combined current & future endpoint
+  const primaryValuationUrl = useAutoTrader
+    ? autoTraderUrl
+    : internalTrade.ok
+      ? bregoCurrentUrl
+      : bregoCombinedUrl;
 
   const [autoCheckRes, valuationRes] = await Promise.all([
     fetchOneAutoJson(autoCheckUrl, oneAutoApiKey),
-    fetchOneAutoJson(primaryValuationUrl, oneAutoApiKey),
+    skipValuation
+      ? Promise.resolve({ ok: false, status: 0, timedOut: false, payload: null })
+      : fetchOneAutoJson(primaryValuationUrl, oneAutoApiKey),
   ]);
 
   const errors: string[] = [];
@@ -617,9 +639,11 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   let valuation: VehicleValuationData | null = null;
   let rawValuation: unknown = valuationRes.payload;
-  let valuationStatus: SupplierCheckStatus = 'unavailable';
+  let valuationStatus: SupplierCheckStatus = skipValuation ? 'not_performed' : 'unavailable';
 
-  if (valuationRes.timedOut) {
+  if (skipValuation) {
+    valuationStatus = 'not_performed';
+  } else if (valuationRes.timedOut) {
     valuationStatus = 'supplier_timeout';
     errors.push('Valuation: Supplier request timed out.');
   } else if (valuationRes.ok) {
@@ -628,20 +652,29 @@ Deno.serve(async (req: Request): Promise<Response> => {
       payload?.result && typeof payload.result === 'object'
         ? (payload.result as Record<string, unknown>)
         : null;
-    if (preferBrego) {
-      if (payload?.success === true && resultObj) {
-        const retailAvg = asCleanNumber(resultObj.retail_average_valuation);
-        const tradeAvg = asCleanNumber(resultObj.trade_average_valuation);
+    if (!useAutoTrader) {
+      // Handle both Brego combined (`result.valuations[]`) and Brego current (`result.retail_average_valuation`)
+      const valuationsArr = Array.isArray(resultObj?.valuations)
+        ? (resultObj.valuations as Array<Record<string, unknown>>)
+        : [];
+      const currentBlock =
+        valuationsArr.find((v) => /current|now|today/i.test(String(v.version ?? ''))) ??
+        valuationsArr[0] ??
+        resultObj;
+
+      if (payload?.success === true && currentBlock) {
+        const retailAvg = asCleanNumber(currentBlock.retail_average_valuation);
+        const tradeAvg = asCleanNumber(currentBlock.trade_average_valuation);
         if (retailAvg !== null || tradeAvg !== null) {
           valuation = {
             provider: 'Brego',
-            vehicleDesc: null,
+            vehicleDesc: asCleanString(resultObj?.vehicle_desc),
             mileageUsed,
             mileageAssumed,
             retailValuation: retailAvg,
             privateValuation:
               retailAvg && tradeAvg ? Math.round((retailAvg + tradeAvg) / 2) : null,
-            partExchangeValuation: asCleanNumber(resultObj.trade_low_valuation) ?? tradeAvg,
+            partExchangeValuation: asCleanNumber(currentBlock.trade_low_valuation) ?? tradeAvg,
             tradeValuation: tradeAvg,
           };
           valuationStatus = 'verified_clear';
@@ -674,36 +707,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
         errors.push('Auto Trader Valuation: Supplier returned no valuation figures.');
       }
     } else {
-      const bregoRes = await fetchOneAutoJson(bregoUrl, oneAutoApiKey);
-      const bResult =
-        bregoRes.payload?.result && typeof bregoRes.payload.result === 'object'
-          ? (bregoRes.payload.result as Record<string, unknown>)
-          : null;
-      if (bregoRes.ok && bregoRes.payload?.success === true && bResult) {
-        rawValuation = bregoRes.payload;
-        const retailAvg = asCleanNumber(bResult.retail_average_valuation);
-        const tradeAvg = asCleanNumber(bResult.trade_average_valuation);
-        if (retailAvg !== null || tradeAvg !== null) {
-          valuation = {
-            provider: 'Brego',
-            vehicleDesc: null,
-            mileageUsed,
-            mileageAssumed,
-            retailValuation: retailAvg,
-            privateValuation:
-              retailAvg && tradeAvg ? Math.round((retailAvg + tradeAvg) / 2) : null,
-            partExchangeValuation: asCleanNumber(bResult.trade_low_valuation) ?? tradeAvg,
-            tradeValuation: tradeAvg,
-          };
-          valuationStatus = 'verified_clear';
-        } else {
-          valuationStatus = 'invalid_response';
-          errors.push('Valuation: Fallback supplier returned no valuation figures.');
-        }
-      } else {
-        valuationStatus = bregoRes.timedOut ? 'supplier_timeout' : 'unavailable';
-        errors.push(`Valuation: ${extractOneAutoError(payload, valuationRes.status)}`);
-      }
+      valuationStatus = 'invalid_response';
+      errors.push(`Auto Trader Valuation: ${extractOneAutoError(payload, valuationRes.status)}`);
     }
   } else {
     valuationStatus = 'unavailable';

@@ -1,10 +1,11 @@
 import { useEffect, useState, type FC } from 'react';
 import { Info, Loader2 } from 'lucide-react';
-import type { DossierTab, ScanBatchItem } from '../../types/plateIntel';
+import type { ScanBatchItem } from '../../types/plateIntel';
 import { lookupVehicleMock, searchVehicleOsintMock } from '../../lib/mockApiClient';
 import { fetchVehicleProvenance } from '../../lib/vehicleProvenance';
 import { fetchVehicleSalvage } from '../../lib/vehicleSalvage';
-import { DossierScreen } from '../../components/DossierScreen';
+import { buildDemoRetailEnhanced } from '../../lib/retailEnhancedApi';
+import { EnhancedRetailReport } from '../../components/EnhancedRetailReport';
 import { SiteLayout } from '../components/SiteLayout';
 import { VrmSearchBar } from '../components/VrmSearchBar';
 import { usePageMeta, useRouter } from '../router';
@@ -15,12 +16,11 @@ export const SampleReportPage: FC<{ affiliate?: AffiliateAttribution | null }> =
 }) => {
   const { navigate } = useRouter();
   const [sampleItem, setSampleItem] = useState<ScanBatchItem | null>(null);
-  const [activeTab, setActiveTab] = useState<DossierTab>('summary');
 
   usePageMeta({
-    title: 'Sample Vehicle Report — Car AI',
+    title: 'Sample Enhanced Vehicle Report — Car AI',
     description:
-      'Explore an illustrative Car AI UK vehicle intelligence report showing DVLA/DVSA history, provenance layout, valuation benchmarks, and AI inspection guidance.',
+      'Explore an illustrative Car AI B2C retail vehicle report showing Experian provenance, SalvageGuide, OEM digital service history, recalls, Cazana adverts, Brego valuations & depreciation, comparables, Solifi ownership forecasts, and AI buying advice.',
     canonicalPath: '/sample-report',
   });
 
@@ -47,6 +47,30 @@ export const SampleReportPage: FC<{ affiliate?: AffiliateAttribution | null }> =
         fetchVehicleSalvage('YN67KXF', { mode: 'mock' }),
       ]);
 
+      const enhancedData = buildDemoRetailEnhanced('YN67KXF');
+      const enrichedOsint = osintData.premium_full_guide
+        ? {
+            ...osintData,
+            premium_full_guide: {
+              ...osintData.premium_full_guide,
+              seller_questions: [
+                'Has BMW safety recall campaign 0032420300 (driver airbag inflator) been completed, and do you have the dealer confirmation letter?',
+                'Can you provide the specialist invoice for the single-piece crank hub upgrade referenced in the online auction notes?',
+                'The latest OEM service was in September 2025 at 44,320 miles — has any interim work or rear tyre replacement been completed since the October 2026 sale?',
+                'Are both original keys, the V5C logbook, and locking wheel nut present?',
+              ],
+              recommended_actions: [
+                'Verify recall completion directly with BMW UK using VIN WBS8M920905K18472 before transferring funds.',
+                'Inspect rear Michelin Pilot Sport 4S tread depth and brake disc lip (high-wear items on F80 Competition models).',
+                'Check cold-start S55 idle stability, DCT low-speed shift smoothness, and differential fluid weep.',
+                'Benchmark any asking price against the Brego £36,495 retail average and live £32,950–£38,750 UK comparables.',
+              ],
+              asking_price_assessment:
+                'With a Brego retail average of £36,495, strong 84/100 market desirability, and full BMW digital history including the vital 1,200-mile running-in service, a fair dealer price sits around £35,500–£37,000 once recall completion is confirmed.',
+            },
+          }
+        : osintData;
+
       if (!active) return;
       const nowIso = new Date().toISOString();
       const item: ScanBatchItem = {
@@ -58,7 +82,7 @@ export const SampleReportPage: FC<{ affiliate?: AffiliateAttribution | null }> =
           formatted: 'YN67 KXF',
           confidence: 0.99,
           confirmed: true,
-          source: 'manual',
+          source: 'demo',
           vehicleHint: '2017 BMW M3 Competition',
           ambiguousChars: false,
         },
@@ -68,13 +92,16 @@ export const SampleReportPage: FC<{ affiliate?: AffiliateAttribution | null }> =
           osint: 'success',
           salvage: 'success',
           provenance: 'success',
+          enhanced: 'success',
         },
-        vehicleData,
-        osintData,
-        salvageData,
+        vehicleData: { ...vehicleData, isDemoData: true },
+        osintData: { ...enrichedOsint, isDemoData: true },
+        salvageData: { ...salvageData, isDemoData: true },
         salvageError: null,
-        provenanceData,
+        provenanceData: { ...provenanceData, isDemoData: true },
         provenanceError: null,
+        enhancedData,
+        enhancedError: null,
         errors: [],
         startedAt: nowIso,
         completedAt: nowIso,
@@ -89,16 +116,16 @@ export const SampleReportPage: FC<{ affiliate?: AffiliateAttribution | null }> =
 
   return (
     <SiteLayout affiliateNotice={affiliate}>
-      {/* Bright illustrative disclosure banner */}
+      {/* Clear illustrative demonstration banner */}
       <div className="border-b border-amber-200 bg-amber-50 text-amber-950">
         <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:px-6 lg:px-8">
           <div className="flex items-start gap-2.5 text-xs sm:text-sm">
             <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
             <div>
-              <strong className="font-bold">Illustrative Sample Report</strong>
+              <strong className="font-bold">Illustrative Demonstration Report</strong>
               <span className="ml-1.5 text-amber-900/90">
-                Shown with mock demonstration data so you can explore the layout and source labels.
-                Not a live supplier lookup.
+                Built using the exact live retail report layout and charts with illustrative
+                demonstration data (not live supplier records for a real vehicle).
               </span>
             </div>
           </div>
@@ -112,64 +139,16 @@ export const SampleReportPage: FC<{ affiliate?: AffiliateAttribution | null }> =
         </div>
       </div>
 
-      {/* Quick section jump bar */}
-      <div className="sticky top-16 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-md">
-        <div className="mx-auto flex max-w-6xl items-center gap-1.5 overflow-x-auto px-4 py-2.5 no-scrollbar sm:px-6 lg:px-8">
-          {(
-            [
-              { id: 'summary', label: 'Overview & Provenance' },
-              { id: 'mot', label: 'MOT & Mileage' },
-              { id: 'timeline', label: 'Timeline' },
-              { id: 'osint', label: 'Web Intel & Adverts' },
-              { id: 'photos', label: 'Photos' },
-              { id: 'copilot', label: 'Viewing Co-Pilot' },
-            ] as Array<{ id: DossierTab; label: string }>
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveTab(tab.id)}
-              className={`shrink-0 cursor-pointer rounded-xl px-4 py-2 text-xs font-bold transition-colors ${
-                activeTab === tab.id
-                  ? 'bg-[#0057FF] text-white shadow-xs'
-                  : 'text-slate-600 hover:bg-[#EEF4FF] hover:text-[#0057FF]'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
       <div className="bg-[#F4F7FC] py-6">
-        <div className="mx-auto max-w-6xl px-0 sm:px-6 lg:px-8">
-        {!sampleItem ? (
-          <div className="flex min-h-[360px] items-center justify-center gap-2 text-sm text-slate-600">
-            <Loader2 className="h-4 w-4 animate-spin text-blue-700" />
-            <span>Loading sample report…</span>
-          </div>
-        ) : (
-          <DossierScreen
-            item={sampleItem}
-            activeTab={activeTab}
-            apiMode="mock"
-            canAccessBuyerPass
-            canAccessTradePro
-            isVehicleUnlocked
-            onOpenPaywall={() => navigate('/pricing')}
-            onRunPaidCheck={() => navigate('/check')}
-            onRevalueMileage={() => undefined}
-            isWatchlisted={false}
-            onToggleWatchlist={() => undefined}
-            onSelectTab={setActiveTab}
-            onBackToCapture={() => navigate('/')}
-            onRetryVehicle={() => undefined}
-            onRetryOsint={() => undefined}
-            onRetrySalvage={() => undefined}
-            onRetryProvenance={() => undefined}
-            onRequestFullGuide={() => undefined}
-          />
-        )}
+        <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
+          {!sampleItem ? (
+            <div className="flex min-h-[360px] items-center justify-center gap-2 text-sm text-slate-600">
+              <Loader2 className="h-4 w-4 animate-spin text-[#0057FF]" />
+              <span>Loading enhanced sample report…</span>
+            </div>
+          ) : (
+            <EnhancedRetailReport item={sampleItem} apiMode="mock" isDemoReport />
+          )}
         </div>
       </div>
 
@@ -179,7 +158,8 @@ export const SampleReportPage: FC<{ affiliate?: AffiliateAttribution | null }> =
             Ready to check a real car?
           </h2>
           <p className="mt-2 text-sm text-slate-600">
-            Pop any UK registration below for a free initial DVLA and DVSA MOT check.
+            Enter any UK registration below for a free initial DVLA and DVSA MOT check before
+            unlocking the full enhanced report.
           </p>
           <div className="mt-6 text-left">
             <VrmSearchBar

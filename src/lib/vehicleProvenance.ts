@@ -60,7 +60,7 @@ function buildMockProvenance(vrm: string, currentMileage?: number): VehicleProve
         previousSearchCount: 3,
       },
       valuation: {
-        provider: 'Auto Trader',
+        provider: 'Brego',
         vehicleDesc: 'BMW M3 3.0 BiTurbo Competition Saloon 4dr Petrol DCT (450 ps)',
         mileageUsed: m3Mileage,
         retailValuation: 36_495,
@@ -279,7 +279,8 @@ function buildMockProvenance(vrm: string, currentMileage?: number): VehicleProve
 /**
  * Invokes the `vehicle-provenance` Supabase Edge Function to run One Auto API's
  * Experian AutoCheck (Finance, Stolen, Write-Off, Plate/Keeper/Colour history)
- * and Auto Trader Valuation in a single call.
+ * and Brego Valuation (or skips valuation when `vehicle-retail-enhanced` fetches
+ * Brego's combined current + future valuation once).
  */
 export async function fetchVehicleProvenance(
   vrm: string,
@@ -290,6 +291,7 @@ export async function fetchVehicleProvenance(
     make?: string;
     yearOfManufacture?: number;
     forceLive?: boolean;
+    skipValuation?: boolean;
   },
 ): Promise<VehicleProvenanceResponse> {
   const cleanVrm = normaliseVrm(vrm);
@@ -327,6 +329,7 @@ export async function fetchVehicleProvenance(
         ...(options?.make ? { make: options.make } : {}),
         ...(options?.yearOfManufacture ? { yearOfManufacture: options.yearOfManufacture } : {}),
         ...(options?.forceLive ? { forceLive: true } : {}),
+        ...(options?.skipValuation ? { skipValuation: true } : {}),
       },
     },
   );

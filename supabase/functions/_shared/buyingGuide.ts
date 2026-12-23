@@ -68,6 +68,20 @@ const SCHEMA_B = {
       type: 'ARRAY',
       items: { type: 'STRING' },
     },
+    seller_questions: {
+      type: 'ARRAY',
+      description: '4-6 pointed, vehicle-specific questions to ask the seller before travelling or paying a deposit.',
+      items: { type: 'STRING' },
+    },
+    recommended_actions: {
+      type: 'ARRAY',
+      description: '3-5 concrete next actions before buying (e.g., verify recall completion, request missing OEM service invoice, independent inspection).',
+      items: { type: 'STRING' },
+    },
+    asking_price_assessment: {
+      type: 'STRING',
+      description: 'Short factual commentary comparing market valuations, desirability, comparables, and repair/maintenance risk without inventing an asking price if none was provided.',
+    },
   },
   required: [
     'verdict_headline',
@@ -76,6 +90,9 @@ const SCHEMA_B = {
     'known_model_faults',
     'physical_inspection_checklist',
     'negotiation_leverage',
+    'seller_questions',
+    'recommended_actions',
+    'asking_price_assessment',
   ],
 } as const;
 
@@ -89,6 +106,7 @@ function buildVehicleDataBlock(input: BuyingGuidePromptInput): {
   currentMileage: string;
   motHistorySummary: string;
   osintSummary: string;
+  enhancedSummary: string;
 } {
   const ctx = input.vehicleContext;
   return {
@@ -104,6 +122,7 @@ function buildVehicleDataBlock(input: BuyingGuidePromptInput): {
         : 'Unknown',
     motHistorySummary: ctx?.motHistorySummary?.trim() || 'No MOT advisories or failures supplied.',
     osintSummary: input.osintSummary.trim() || 'No notable web or auction findings.',
+    enhancedSummary: ctx?.enhancedSummary?.trim() || 'No additional enhanced supplier streams provided.',
   };
 }
 
@@ -152,16 +171,20 @@ VEHICLE DATA:
 ${wrapUntrustedExternalData('dvsa_mot', d.motHistorySummary, 3000)}
 - Web / OSINT Findings Summary:
 ${wrapUntrustedExternalData('osint_summary', d.osintSummary, 2000)}
+- Verified Enhanced Supplier Intelligence (Provenance, Recalls, Taxi, OEM Service History, Historical Adverts, Brego Valuations, Comparables, Solifi SMR & Costs):
+${wrapUntrustedExternalData('verified_supplier_summary', d.enhancedSummary, 3500)}
 - Free Checks Already Shown:
 ${top3Formatted}
 
 RULES:
 - Expand beyond the 3 headline checks already shown without repeating them verbatim.
+- Incorporate verified enhanced supplier findings (recalls, taxi history, OEM digital service records, historical adverts, Brego valuation & depreciation, comparable market prices, Solifi SMR/service schedules, and lifespan) into your verdict, seller questions, recommended actions, and asking-price assessment.
+- NEVER invent missing data or present assumptions, pending checks, or unavailable streams as verified facts or "clear" checks.
 - Use UK automotive terminology (MOT, V5C, wet belt, DPF, EGR, dual-mass flywheel, subframe, sill corrosion, Cat S/N).
 - Tailor every check to the exact engine/gearbox/age combination, actual mileage, and MOT advisory pattern.
 - Give realistic UK independent-garage repair cost ranges in GBP (£) for each known fault.
-- Provide actionable negotiation points the buyer or trader can use to knock money off the asking price.
-- Be direct and factual. Never invent MOT defects or web hits not present in the input data.`;
+- Provide actionable negotiation points, pointed seller questions, and pre-purchase actions.
+- Be direct and factual. Never invent MOT defects or supplier findings not present in the input data.`;
 }
 
 async function callGeminiStructured<T>(
