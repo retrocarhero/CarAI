@@ -58,6 +58,11 @@ function getMockSalvageResponse(vrm: string): SalvageCheckResponse {
   };
 }
 
+/** Static fixture for the explicitly labelled public sample only; never performs a lookup. */
+export function getSampleReportSalvage(): SalvageCheckResponse {
+  return { ...getMockSalvageResponse('YN67KXF'), isDemoData: true };
+}
+
 /**
  * Invokes the `vehicle-salvage` Supabase Edge Function (One Auto API SalvageGuide)
  * and surfaces exact HTTP/API diagnostics on failure.

@@ -1,9 +1,9 @@
 import { useEffect, useState, type FC } from 'react';
-import { Info, Loader2 } from 'lucide-react';
+import { AlertCircle, Info, Loader2 } from 'lucide-react';
 import type { ScanBatchItem } from '../../types/plateIntel';
 import { lookupVehicleMock, searchVehicleOsintMock } from '../../lib/mockApiClient';
-import { fetchVehicleProvenance } from '../../lib/vehicleProvenance';
-import { fetchVehicleSalvage } from '../../lib/vehicleSalvage';
+import { getSampleReportProvenance } from '../../lib/vehicleProvenance';
+import { getSampleReportSalvage } from '../../lib/vehicleSalvage';
 import { buildDemoRetailEnhanced } from '../../lib/retailEnhancedApi';
 import { EnhancedRetailReport } from '../../components/EnhancedRetailReport';
 import { SiteLayout } from '../components/SiteLayout';
@@ -16,6 +16,7 @@ export const SampleReportPage: FC<{ affiliate?: AffiliateAttribution | null }> =
 }) => {
   const { navigate } = useRouter();
   const [sampleItem, setSampleItem] = useState<ScanBatchItem | null>(null);
+  const [sampleError, setSampleError] = useState<string | null>(null);
 
   usePageMeta({
     title: 'Sample Enhanced Vehicle Report — Car AI',
@@ -43,8 +44,8 @@ export const SampleReportPage: FC<{ affiliate?: AffiliateAttribution | null }> =
             currentMileage,
           },
         }),
-        fetchVehicleProvenance('YN67KXF', currentMileage, { mode: 'mock' }),
-        fetchVehicleSalvage('YN67KXF', { mode: 'mock' }),
+        Promise.resolve(getSampleReportProvenance(currentMileage)),
+        Promise.resolve(getSampleReportSalvage()),
       ]);
 
       const enhancedData = buildDemoRetailEnhanced('YN67KXF');
@@ -106,9 +107,17 @@ export const SampleReportPage: FC<{ affiliate?: AffiliateAttribution | null }> =
         startedAt: nowIso,
         completedAt: nowIso,
       };
+      setSampleError(null);
       setSampleItem(item);
     };
-    void load();
+
+    void load().catch((error: unknown) => {
+      console.error('Unable to initialise illustrative sample report', error);
+      if (active) {
+        setSampleError("We couldn't load the illustrative sample report right now. Please try reloading.");
+      }
+    });
+
     return () => {
       active = false;
     };
@@ -141,7 +150,31 @@ export const SampleReportPage: FC<{ affiliate?: AffiliateAttribution | null }> =
 
       <div className="bg-[#F4F7FC] py-6">
         <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
-          {!sampleItem ? (
+          {sampleError ? (
+            <div
+              role="alert"
+              className="flex min-h-[360px] flex-col items-center justify-center gap-3 rounded-3xl border border-rose-200 bg-white px-6 py-10 text-center text-sm text-slate-700 shadow-xs"
+            >
+              <AlertCircle className="h-7 w-7 text-rose-600" />
+              <p className="max-w-md font-semibold text-slate-900">{sampleError}</p>
+              <div className="mt-2 flex flex-wrap justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="cursor-pointer rounded-xl bg-[#0057FF] px-4 py-2 text-xs font-bold text-white hover:bg-[#0046D5]"
+                >
+                  Reload sample report
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigate('/check')}
+                  className="cursor-pointer rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-800 hover:bg-slate-50"
+                >
+                  Run a free real check
+                </button>
+              </div>
+            </div>
+          ) : !sampleItem ? (
             <div className="flex min-h-[360px] items-center justify-center gap-2 text-sm text-slate-600">
               <Loader2 className="h-4 w-4 animate-spin text-[#0057FF]" />
               <span>Loading enhanced sample report…</span>
